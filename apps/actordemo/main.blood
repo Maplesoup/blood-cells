@@ -111,12 +111,6 @@ shareable extern service Host {
     /// work, 3 `KEY` of the account to do it.
     fn knob(which: u64) -> u64 = "demo_knob"
 }
-layer Tell: cells.Watch needs { Host } {
-    fn note(what: cells.Notice) {
-        match what { .Up { node } => Host.say(1u64, node, 0u64), .Down { node } => Host.say(2u64, node, 0u64), .Connected { node } => Host.say(3u64, node, 0u64), .Ended { node } => Host.say(4u64, node, 0u64) }
-    }
-}
-
 /// `n` families of four lose one of theirs each, and all four of each start afresh.
 @export("demo_tree") pub fn demo_tree(n: u64) {
     provide { Host, cells.RegionSys, cells.Room.Regions, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -130,7 +124,6 @@ layer Tell: cells.Watch needs { Host } {
             for f in 0u64..n { cells.pool_send(p, Bank.at(1u64, f), Bank.msg_lose()) }
             at_peace(p)
             Host.say(19u64, n, cells.Room.now() - start)
-            Host.say(20u64, cells.pool_sum(p, paid_of) ?? 9u64, 0u64)
             cells.pool_halt(p)
             std.tasks.Task.join_ok(move r)
         }
@@ -157,10 +150,6 @@ priv fn at_peace(p: cells.Pool<Bank.Msg>) needs { std.sys.Clock } {
             for i in 0u64..n { cells.pool_send(p, Bank.at(1u64, i), Bank.msg_save(0u64, ms(wait))) }
             settle(p)
             Host.say(13u64, n, cells.Room.now() - start)
-            Host.say(14u64, cells.pool_sum(p, paid_of) ?? 0u64, 0u64)
-            for how in 1u64..4u64 { cells.pool_send(p, Bank.at(1u64, how), Bank.msg_save(how, ms(wait))) }
-            settle(p)
-            Host.say(14u64, cells.pool_sum(p, paid_of) ?? 0u64, 1u64)
             for round in 0u64..2u64 {
                 if round == 1u64 { for i in 0u64..at_once { cells.pool_send(p, Bank.at(1u64, i), Bank.msg_save(3u64, ms(wait))) }; std.sys.Clock.sleep(std.time.millis(20)) }
                 let before = (cells.Room.now(), cells.pool_handled(p))
@@ -181,8 +170,6 @@ priv fn settle(p: cells.Pool<Bank.Msg>) needs { std.sys.Clock } {
     while !(cells.pool_pending(p) == 0u64 && cells.pool_quiet(p) && cells.pool_pending(p) == 0u64) { std.sys.Clock.sleep(std.time.nanos(100_000)) }
 }
 
-priv fn paid_of(m: Bank.Msg) -> u64 { if m is .state__ { it } { it[0].paid } else { 0u64 } }
-priv fn paid_in(m: Branch) -> u64 { if m is .Bank(.state__ { it }) { it[0].paid } else { 0u64 } }
 priv fn ms(n: u64) -> std.time.Duration { std.time.nanos(n * 1_000_000u64) }
 
 /// `flying` messages make `hops` hops among `accounts` accounts, around the ring or at random.
@@ -229,7 +216,7 @@ priv fn ms(n: u64) -> std.time.Duration { std.time.nanos(n * 1_000_000u64) }
 
 /// Serves as node 1 of machine `node`, with its part of the accounts of `on` machines: `ON` and `ACCOUNTS`. With `payments`, sends that many to `accounts` accounts once `wait` nodes are up.
 @export("demo_node") pub fn demo_node(node: u64, epoch: u64, addr: u64, seed_node: u64, seed_addr: u64, wait: u64, payments: u64, accounts: u64, asks: u64, hops: u64) {
-    provide { Host, cells.RegionSys, cells.Room.Regions, Tell, cells.Past.None, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Live, Disk.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { Host, cells.RegionSys, cells.Room.Regions, cells.Past.None, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Live, Disk.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let p: cells.Pool<Branch> = cells.pool_new<Branch>(50_000u64, 2u64, cells.Limits { spin: std.time.nanos(Host.knob(0u64)) })
         let w = cells.wire_new(cells.NodeSpec { node: node * 4u64 - 3u64, epoch, addr, seed_node: if seed_node == 0u64 { 0u64 } else { seed_node * 4u64 - 3u64 }, seed_addr })
         let on = std.num.max(Host.knob(6u64), 1u64)
@@ -246,10 +233,9 @@ priv fn ms(n: u64) -> std.time.Duration { std.time.nanos(n * 1_000_000u64) }
                 while cells.wire_holds(w) == 0u64 { std.sys.Clock.sleep(std.time.millis(1)) }
                 accounts_open(p, std.num.max(Host.knob(7u64), 1u64), on)
                 let sent = payments == 0u64
-                let told = (0u64, 0u64, 0u64)
                 while true {
                     try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => break }
-                    if !sent && cells.wire_alive(w) >= wait && cells.wire_holds(w) > 0u64 {
+                    if !sent && cells.machines(p).len() >= wait && cells.wire_holds(w) > 0u64 {
                         sent = true
                         try { std.tasks.sleep(std.time.seconds(1))? } catch { std.tasks.Cancelled { .. } => break }
                         let start = cells.Room.now()
@@ -293,10 +279,6 @@ priv fn ms(n: u64) -> std.time.Duration { std.time.nanos(n * 1_000_000u64) }
                             for i in 0u64..asks { cells.pool_send(p, account(i % accounts, on), Bank.msg_save(4u64 + i % 2u64, ms(if i % 2u64 == 0u64 { 60_000u64 } else { 4_000u64 }))) }
                             Host.say(16u64, asks, 0u64)
                         }
-                    }
-                    if cells.pool_sum(p, paid_in) is .Some(paid) {
-                        let now = (cells.wire_holds(w), cells.pool_actors(p), paid)
-                        if now != told { told = now; Host.say(7u64, now.0, now.1); Host.say(8u64, paid, cells.pool_handled(p)) }
                     }
                 }
                 std.tasks.Task.join_ok(move io)

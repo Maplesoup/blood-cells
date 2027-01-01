@@ -102,7 +102,6 @@ pub struct Grid {
     /// Messages for machines that are not there.
     nobody: Vec<Vec<u8>> = []
     clashes: u64 = 0u64
-    moved: u64 = 0u64
 }
 
 /// Has this node give away what it holds, or take its share again.
@@ -223,7 +222,6 @@ priv fn keep_newer(mut m: std.Map<u64, Kept>, key: u64, move st: Kept) -> bool {
 /// Hands shard `s` and its queue to node `to`. Stays as it was if the link takes nothing now.
 priv fn give(mut g: Grid, now: u64, s: u64, to: u64) {
     let actors = g.shards[s].actors.entries()
-    let n = actors.len()
     // Too many for one message go ahead of it.
     let size = 0u64
     let part: Vec<(u64, Kept)> = []
@@ -237,12 +235,11 @@ priv fn give(mut g: Grid, now: u64, s: u64, to: u64) {
     for p in move parts {
         let kept = p.clone()
         // One that the link does not take now goes with the next try, and those before it are there already, no worse for it.
-        if !wire_out(mut g, now, to, .Part { shard: s, actors: move p }) { for x in move kept { rest.push(move x) } } else { for (key, _) in kept { let _ = g.shards[s].actors.remove(key) }; g.moved += kept.len(); n -= kept.len() }
+        if !wire_out(mut g, now, to, .Part { shard: s, actors: move p }) { for x in move kept { rest.push(move x) } } else { for (key, _) in kept { let _ = g.shards[s].actors.remove(key) } }
     }
     if rest.len() > 0u64 { g.dirty = true; return }
     let actors = move part
     if !wire_out(mut g, now, to, .Take { shard: s, actors: move actors }) { g.dirty = true; return }
-    g.moved += n
     g.shards[s].actors.clear()
     let_go(mut g, now, s)
 }

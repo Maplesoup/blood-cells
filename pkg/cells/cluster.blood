@@ -19,8 +19,7 @@ namespace cells
     /// Please ping `target` and pass its answer on.
     PingFor { seq: u64, target: u64 },
     /// `count` messages numbered from `seq` on, packed one after another in `some`, each behind the address it is for.
-    /// With `hurry` the sender waits to hear that they have come.
-    Data { session: u64, seq: u64, hurry: bool, count: u64, some: Vec<u8> },
+    Data { session: u64, seq: u64, count: u64, some: Vec<u8> },
     /// Every message of `session` up to `upto` has arrived.
     Got { session: u64, upto: u64 },
 }
@@ -55,8 +54,7 @@ pub struct Link {
     in_epoch: u64 = 0u64
     in_session: u64 = 0u64
     in_next: u64 = 1u64
-    /// Whether the last message waiting is to be confirmed at once, and up to where others were confirmed.
-    hurry: bool = false
+    /// Up to where these were confirmed.
     in_told: u64 = 0u64
     /// What arrived before its turn, by number.
     early: std.Map<u64, Pending> = std.Map.new()
@@ -250,9 +248,7 @@ priv fn pump(mut c: Cluster, now: u64, i: u64) {
         if at == 0u64 { c.members[i].link.sent_at = now }
         c.members[i].link.flying += n
         c.members[i].link.flown = std.num.max(c.members[i].link.flown, seq + n - 1u64)
-        let hurry = c.members[i].link.hurry && at + n == c.members[i].link.waiting.len()
-        if hurry { c.members[i].link.hurry = false }
-        post_frame(mut c, node, .Data { session, seq, hurry, count: n, some })
+        post_frame(mut c, node, .Data { session, seq, count: n, some })
     }
 }
 
@@ -282,8 +278,6 @@ priv fn confirm(mut c: Cluster, i: u64) {
     post_frame(mut c, node, .Got { session, upto })
 }
 
-/// Has the messages waiting for `node` confirmed as soon as they come.
-pub fn hasten(mut c: Cluster, node: u64) { if index_of(c, node) is .Some(i) { c.members[i].link.hurry = true } }
 
 /// Takes in message `seq` of the session under way with member `i`, passing on what is now in turn.
 priv fn take_one(mut c: Cluster, i: u64, seq: u64, to: u64, move bytes: Vec<u8>) {
@@ -331,7 +325,7 @@ pub fn on_frame(mut c: Cluster, now: u64, move f: Frame) {
                 }
             }
         }
-        .Data { session, seq: first, hurry, count, some } => {
+        .Data { session, seq: first, count, some } => {
             // A node held dead must first deny it, or it could be heard after its messages were given up.
             if c.members[i].is.health == .Dead { post_frame(mut c, node, .Ack { seq: 0u64 }); return }
             let l = (c.members[i].link.in_epoch, c.members[i].link.in_session)
@@ -354,7 +348,7 @@ pub fn on_frame(mut c: Cluster, now: u64, move f: Frame) {
             } catch { _ => () }
             // One that came again was sent for want of a confirmation.
             let upto = c.members[i].link.in_next - 1u64
-            if hurry || first <= c.members[i].link.in_told || upto >= c.members[i].link.in_told + GOT_EVERY { confirm(mut c, i) }
+            if first <= c.members[i].link.in_told || upto >= c.members[i].link.in_told + GOT_EVERY { confirm(mut c, i) }
         }
         .Got { session, upto } => {
             if session != c.members[i].link.session { return }

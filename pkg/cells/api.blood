@@ -164,8 +164,6 @@ pub struct Job<R> { priv raw: RawJob }
 /// Whether `job` is one of the service that `like` is of: for a program that does the jobs of several.
 pub fn RawJob.is_like<R>(job: RawJob, move like: Job<R>) -> bool { let Job { raw } = move like; job.service == raw.service }
 pub struct RawJob { service: u64, data: Parcel }
-/// For a program whose actors have no jobs of their own.
-pub fn no_jobs(_job: RawJob) -> Answer { .Down }
 
 /// Sends `m` to `to`, once the function that says so has finished.
 @inline pub fn Context.send<S, T>(mut c: Context<S>, to: Id<T>, move m: Told<T>) {

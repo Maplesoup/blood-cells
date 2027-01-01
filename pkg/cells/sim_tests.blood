@@ -1,4 +1,85 @@
+/// The pool itself, run by one thread that decides what happens next, in place of the
+/// workers. Mailboxes, questions, timers, crashes, families and moving shards are the real ones; only who comes
+/// next is drawn from `Gen`, so that a failure can be made to happen again and shortened. For tests of this library: those
+/// of a program want a `World`, which knows how to tell what happened.
+///
+/// What it does not try is two things at the same moment, which the tests on real threads are for.
 namespace cells
+
+/// Its clock, whether the next handler crashes, and from which number on actors never do. A `Room.Simulated` with the
+/// same list tells the pool.
+pub fn sim_dials() -> Vec<std.sync.Atomic<u64>> { [std.sync.Atomic.new(1_000_000_000u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(NOBODY)] }
+
+pub layer Room.Simulated(dials: Vec<std.sync.Atomic<u64>>): Room {
+    fn table(_n: u64) -> u64 { 0u64 }
+    fn done(_first: u64, _n: u64) {}
+    fn enter(_id: u64) {}
+    fn leave() {}
+    fn detach(_xs: [u8]) {}
+    fn adopt(_id: u64, _xs: [u8]) {}
+    fn kill(_id: u64) {}
+    fn now() -> u64 { read(dials[0u64]) }
+    fn wall() -> u64 { read(dials[0u64]) }
+    fn fault(key: u64) -> bool { swapped(dials[1u64], 0u64) != 0u64 && key < read(dials[2u64]) }
+}
+
+/// Does one thing, or lets time pass until there is one. `false` when nothing is left. `trouble` says how
+/// often a handler crashes, and how often time passes though there is something to do.
+pub fn sim_step<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, mut t: std.Tape, dials: Vec<std.sync.Atomic<u64>>, trouble: Trouble) -> bool needs { Room } {
+    let lanes: Vec<u64> = []
+    for i in 0u64..p.lanes.len() { let waits = p.lanes[i].with { mut d => d.len() }; if waits > 0u64 { lanes.push(i) } }
+    let n = lanes.len()
+    if n == 0u64 || (read(p.pending) > 0u64 && bad_luck(mut t, trouble.slow)) { return sim_pass(p, dials) }
+    let at = t.pick(n)
+    let me = t.pick(p.workers)
+    let .Some(i) = take(p, lanes[at]) else { return true }
+    if bad_luck(mut t, trouble.crash) { set(dials[1u64], 1u64) }
+    let hold = NOBODY
+    let raw = raw_out(kit_new(p.births, me))
+    if turn(p, me, i, mut hold, mut raw) { recover(p, me, i) }
+    raw_drop(move raw)
+    set(dials[1u64], 0u64)
+    if hold != NOBODY { enqueue(p, me, hold) }
+    if peek(p.left[me * STEP]) > 0u64 { hand_out(p, me) }
+    true
+}
+
+/// Moves the clock to what is due next, and does that.
+priv fn sim_pass<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, dials: Vec<std.sync.Atomic<u64>>) -> bool needs { Room } {
+    if read(p.pending) > 0u64 {
+        let due = p.dues.with { mut h => h.pop() }
+        if due is .Some(d) {
+            let at = std.u64.MAX - d.sooner
+            if at > read(dials[0u64]) { set(dials[0u64], at) }
+            let none = NOBODY
+            finish(p, outside(p), d.ticket, .None, mut none, false)
+            return true
+        }
+    }
+    false
+}
+
+/// Goes on until nothing is left to do, or answers `false` after `trouble.steps`.
+pub fn sim_run<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, dials: Vec<std.sync.Atomic<u64>>, trouble: Trouble) -> bool needs { Room, std.Gen } {
+    let (tape, token) = Gen.take_tape()
+    let done = false
+    for _ in 0u64..trouble.steps { if !sim_step(p, mut tape, dials, trouble) { done = true; break } }
+    Gen.put_tape(move tape, token)
+    done
+}
+
+/// Asks from outside, and lets things happen until there is an answer.
+pub fn sim_ask<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack, T, R: bind.Pack>(p: Pool<M>, dials: Vec<std.sync.Atomic<u64>>, to: Id<T>, move m: Asked<T, R>) -> Reply<R> needs { Room, std.Gen } {
+    let data = asked_data(move m)
+    let question: M = read_here(mut data)
+    let hall = p.free_halls.try_recv() catch { _ => return .TooLate }
+    let ticket = open_ticket(p, 3_600_000_000_000u64, Ticket<M> { key: 0u64, msg: .None, hall })
+    tell(p, key_of(to), Protocol.asked_by(move question, Asker { node: peek(p.node), ticket }))
+    let _ = sim_run(p, dials, no_trouble())
+    let end: Ended = p.halls[hall].try_recv() catch { _ => Ended.Late }
+    let _ = p.free_halls.try_send(hall)
+    match move end { .Answered { answer: a } => opened_any<R>(move a), .Late => .TooLate }
+}
 
 // The real pool, one step at a time in an order that `Gen` draws.
 

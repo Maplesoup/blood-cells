@@ -1,5 +1,26 @@
 namespace cells
 
+/// Crashes handlers of keys below `victims` about one time in four.
+pub layer Room.Chaos(move rng: std.sync.Atomic<u64>, victims: u64): Room needs { std.sys.Clock } {
+    fn table(_n: u64) -> u64 { 0u64 }
+    fn done(_first: u64, _n: u64) {}
+    fn enter(_id: u64) {}
+    fn leave() {}
+    fn detach(_xs: [u8]) {}
+    fn adopt(_id: u64, _xs: [u8]) {}
+    fn kill(_id: u64) {}
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> u64 { std.time.wall_ns().to_u64() }
+    fn fault(key: u64) -> bool {
+        let x = rng.load(std.sync.Ordering.Relaxed)
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        rng.store(x, std.sync.Ordering.Relaxed)
+        key < victims && (x >> 11u64) % 4u64 == 0u64
+    }
+}
+
 /// A state with text of its own, and messages with and without memory behind them.
 @derive(bind.Pack) pub struct Tally { count: u64, words: str }
 

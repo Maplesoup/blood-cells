@@ -1,4 +1,4 @@
-# Three nodes share ACCOUNTS processes, and the first sends PAY payments to them, as in `bench_cluster.sh`; then one
+# Three nodes share ACCOUNTS processes, and the first sends PAY payments to them; then one
 # message at a time hops HOPS times between random accounts.
 #   elixir --sname a --cookie x cluster.exs PAY ACCOUNTS HOPS [backup]
 # Bare processes and ready-made pids: the least Elixir can do. With `backup`, an account that has gone through its

@@ -6,9 +6,9 @@
 namespace cells
 
 /// What the program that stays gives a system as it starts.
-pub layer cells.Host = { cells.Room.Regions, cells.Watch.Off, cells.Past.None, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.tasks.PoolTasks }
+pub layer cells.Host = { cells.Room.Regions, cells.Past.None, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.tasks.PoolTasks }
 /// The same without what `graft build` provides itself: `history.Past`.
-pub layer cells.Machine = { cells.Room.Regions, cells.Watch.Off, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.tasks.PoolTasks }
+pub layer cells.Machine = { cells.Room.Regions, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.tasks.PoolTasks }
 
 // What a system shows in its seat, after what every release does.
 pub const N_GROUPS: u64 = 4u64
@@ -47,7 +47,7 @@ priv fn by_the_side<M: Protocol + std.Portable + std.Storable + std.Clone + bind
 /// Runs the actors of `M` in seat `s`, with room for `room` of them, until told to leave and everything has moved. `beside`
 /// runs next to them, for jobs or a web server, and must return once `pool_over`, as `job_run` does. It starts whoever is to be there, with
 /// [[pool_start_as]]: those that the release before had are there already. When it crashes it is run again after a second.
-pub fn system<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(s: graft.Seat, room: u64, limits: Limits, beside: |Pool<M>| -> () from {}) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn system<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(s: graft.Seat, room: u64, limits: Limits, beside: |Pool<M>| -> () from {}) needs { Room, Past, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let code = graft.code_of(graft.seat_code(s))
     if !Protocol.fits<M>(code) { graft.seat_is(s, graft.SEAT_REFUSED); return }
     let broken = std.sync.Atomic.new(0u64)
@@ -67,7 +67,7 @@ pub fn system<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>
             let j = fork { by_the_side(p, w, s, broken, beside) }
             let (still, left) = (0u64, false)
             while still < 100u64 {
-                std.sys.Clock.sleep(std.time.millis(1))
+                std.sys.Clock.sleep(if left { std.time.millis(1) } else { std.time.millis(5) })
                 let (lost, _) = wire_lost(w)
                 let stuck = wire_stuck(w)
                 for (i, n) in [(N_STUCK, stuck), (N_GROUPS, wire_holds(w)), (N_ACTORS, pool_actors(p)), (graft.N_CRASHED, pool_crashes(p) + read(broken)), (N_BROKEN, read(broken)), (N_DOWN, pool_ailing(p)), (N_LOST, pool_dead(p) + lost), (N_UNKEPT, pool_unkept(p)), (N_OPEN, pool_pending(p)), (graft.N_DONE, pool_handled(p))] { graft.show(s, i, n) }

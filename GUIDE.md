@@ -530,7 +530,7 @@ trial goes back as it was when the new release got it: it loses what it did duri
 - `world.blood`: the pretend world for tests.
 - `birth.blood`: numbers for actors that are started.
 - `tree.blood`: children: who starts afresh when one falls.
-- `sim.blood`: the pool run by one thread in an order that a test draws, so that a failure can be repeated.
+- `sim_tests.blood`: the pool run by one thread in an order that a test draws, so that a failure can be repeated.
 - `node.blood`: the pool, the grid and real sockets together.
 - `system.blood`: a whole system as a program, for `graft run`. `record.blood`: what a program says it is made of, and
   `steps.blood`: what a migration is written with.
@@ -540,9 +540,9 @@ trial goes back as it was when the new release got it: it loses what it did duri
     sh pkg/cells/check.sh            # every test, compiled once
     sh pkg/cells/check.sh 100        # and with a hundred seeds
     blood test pkg/cells/sim_tests.blood --trials 5000
-    sh apps/actordemo/hosts/build.sh && sh apps/actordemo/hosts/try_cluster.sh
-    bash apps/actordemo/hosts/ask_cluster.sh         # questions between nodes, and that every one is answered
-    KILL=1 sh apps/actordemo/hosts/bench_cluster.sh   # what a death under load costs; without KILL, speed
+    sh apps/bank/check_nodes.sh                      # real machines: messages, starts, a kill under load
+    sh apps/actordemo/hosts/build.sh                 # and how fast it is: hops and questions between nodes
+    bash apps/actordemo/hosts/hop_cluster.sh; bash apps/actordemo/hosts/ask_cluster.sh
 
 What to know:
 
