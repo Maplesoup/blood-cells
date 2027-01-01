@@ -534,7 +534,7 @@ trial goes back as it was when the new release got it: it loses what it did duri
 - `node.blood`: the pool, the grid and real sockets together.
 - `system.blood`: a whole system as a program, for `graft run`. `record.blood`: what a program says it is made of, and
   `steps.blood`: what a migration is written with.
-- `hosts/region.c`: memory regions, linked into the program, for it and every library that it loads. Blood's own reuse of
+- `apps/graft/region.c`: memory regions, linked into the program, for it and every library that it loads. Blood's own reuse of
   freed blocks has to be off, which the first pool sees to. It ends a program where Blood had threads before that.
 
     sh pkg/cells/check.sh            # every test, compiled once
