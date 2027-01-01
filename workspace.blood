@@ -1,1 +1,14 @@
-Workspace { members: ["std", "pkg/**", "apps/*"] }
+/// A program of your own is one more of these.
+Workspace {
+    members: [
+        "std",
+        "apps/actordemo",
+        "apps/actorlab",
+        "apps/graft",
+        "apps/poke",
+        "pkg/cells",
+        "pkg/cells_graft",
+        "pkg/graft",
+        "pkg/graft_signed",
+    ]
+}

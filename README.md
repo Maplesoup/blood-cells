@@ -41,7 +41,7 @@ sh apps/bank/check_nodes.sh
 sh pkg/cells/check.sh
 ```
 
-Your own program goes into a folder under `apps`, with `Dep { name: "cells", .. }` in its `package.blood`.
+Your own program goes into a folder under `apps`. It is listed in `workspace.blood`, and has `Dep { name: "cells", .. }` in its `package.blood`.
 
 ## What it looks like
 
