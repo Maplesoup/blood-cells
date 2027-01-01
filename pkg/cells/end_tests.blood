@@ -1,0 +1,116 @@
+/// Actors that are stopped, and those that hear of it.
+namespace cells
+
+@derive(bind.Pack) pub struct Visit { n: u64 }
+@derive(Actor) priv service Guests {
+    fn start(_me: Id<Visit>, n: u64) -> Visit { Visit { n } }
+    fn add(mut s: Visit, n: u64) { s.n += n }
+    fn count(s: Visit) -> u64 { s.n }
+    fn leave(_s: Visit, mut ctx: Context<Visit>) { ctx.stop(ctx.me) }
+    /// Its answer goes out though it ends.
+    fn close(s: Visit, mut ctx: Context<Visit>) -> u64 { ctx.stop(ctx.me); s.n }
+}
+/// Who has guests, and has each go in the end.
+@derive(bind.Pack) pub struct Inn { gone: Vec<u64>, here: Vec<(u64, Id<Visit>)>, sum: u64, down: u64 }
+@derive(Actor) priv service Inns {
+    fn start(_me: Id<Inn>) -> Inn { Inn { gone: [], here: [], sum: 0, down: 0 } }
+    fn take(mut s: Inn, first: u64, n: u64, mut ctx: Context<Inn>) {
+        for i in first..first + n {
+            let g = ctx.start(Guests.msg_start(i))
+            s.here.push((i, g))
+            ctx.watch(g, Inns.msg_gone(i))
+            ctx.send(g, Guests.msg_add(1))
+            match i % 4 {
+                0 => ctx.send(g, Guests.msg_leave())
+                1 => ctx.stop(g)
+                2 => ctx.ask(g, Guests.msg_close(), std.time.seconds(5), Inns.then_closed(i))
+                _ => ctx.after(std.time.millis(1), Inns.msg_end(i))
+            }
+            // Nobody may be there any more for these.
+            ctx.send(g, Guests.msg_add(1))
+            ctx.ask(g, Guests.msg_count(), std.time.seconds(5), Inns.then_late())
+        }
+    }
+    fn end(s: Inn, i: u64, mut ctx: Context<Inn>) { for (n, g) in s.here { if n == i { ctx.stop(g) } } }
+    fn closed(mut s: Inn, r: Reply<u64>, i: u64) { if r is .Got(x) { if x == i + 1 { s.sum += 1 } } }
+    fn late(mut s: Inn, r: Reply<u64>) { if r is .Down { s.down += 1 } }
+    fn gone(mut s: Inn, i: u64) { s.gone.push(i); s.here.retain { x => x.0 != i } }
+    fn told(s: Inn) -> Vec<u64> { let all = [x for x in s.gone]; all.sort(); all.dedup(); [s.gone.len(), all.len(), s.here.len(), s.sum] }
+    fn watch_none(_s: Inn, mut ctx: Context<Inn>) { ctx.watch(Guests.at(1, 77), Inns.msg_gone(7777)) }
+}
+@derive(Kinds) pub enum Village { Guests(Guests.Msg), Inns(Inns.Msg) }
+
+test "actors that are stopped are gone, their places serve others, and who watches hears it once" (seed: u64) {
+    // Far fewer places than guests.
+    let p: Pool<Village> = provide { std.sys.Clock.Live, Room.Plain } { pool_new<Village>(120u64, 4u64, Limits { retry: 3u64, max: 1_000_000u64, batch: 1u64 + seed % 7u64 }) }
+    pool_open_all(p)
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let r = fork { pool_run(p) }
+            let inns: Vec<Id<Inn>> = [pool_start_as(p, n, Inns.msg_start()) for n in 1u64..5u64]
+            for round in 0u64..50u64 {
+                for inn in inns { pool_send(p, inn, Inns.msg_take(round * 20, 20)) }
+                for _ in 0u64..20_000u64 { if inns_empty(p, inns, (round + 1) * 20) { break }; nap(100_000u64) }
+            }
+            for inn in inns { assert told_by(p, inn) == [1000, 1000, 0, 250] }
+            // One that was never there.
+            pool_send(p, inns[0], Inns.msg_watch_none())
+            while told_by(p, inns[0]) != [1001, 1001, 0, 250] { nap(1_000_000u64) }
+            // A number can be had again, and its new holder knows nothing of the old one.
+            let g = pool_start_as(p, 9, Guests.msg_start(5))
+            assert pool_ask(p, g, Guests.msg_close(), std.time.seconds(5)) is .Got(5)
+            while !(pool_ask(p, g, Guests.msg_count(), std.time.seconds(5)) is .Down) { nap(100_000u64) }
+            assert pool_start_as(p, 9, Guests.msg_start(6)) == g && pool_ask(p, g, Guests.msg_count(), std.time.seconds(5)) is .Got(6)
+            pool_halt(p)
+            std.tasks.Task.join_ok(move r)
+        }
+    }
+    let free = p.free.with { mut f => let all = f.clone(); all.sort(); all.dedup(); (f.len(), all.len()) }
+    // All but the four inns and the last guest.
+    assert free == (115u64, 115u64)
+    provide { std.sys.Clock.Live, Room.Plain } { pool_drop(move p) }
+}
+priv fn inns_empty(p: Pool<Village>, inns: Vec<Id<Inn>>, n: u64) -> bool needs { Room } {
+    for inn in inns { if told_by(p, inn)[0] != n { return false } }
+    true
+}
+priv fn told_by(p: Pool<Village>, inn: Id<Inn>) -> Vec<u64> needs { Room } { if move pool_ask(p, inn, Inns.msg_told(), std.time.seconds(5)) is .Got(t) { t } else { [0] } }
+
+prop "the pretended world knows of ends too" {
+    let w: World<Village> = world()
+    let inn = w.start_as(1, Inns.msg_start())
+    w.send(inn, Inns.msg_take(0, 12))
+    w.send(inn, Inns.msg_watch_none())
+    w.run(no_trouble())
+    w.check(w.look(inn, Inns.msg_told()) == [13, 13, 0, 3], "that all guests are gone,")
+}
+
+@derive(bind.Pack) pub struct Lamp { rings: u64 }
+@derive(Actor) priv service Lamps {
+    fn start(_me: Id<Lamp>, n: u64, mut ctx: Context<Lamp>) -> Lamp { ctx.after(std.time.millis(1), Lamps.msg_ring()); Lamp { rings: n * 10 } }
+    fn ring(mut s: Lamp, mut ctx: Context<Lamp>) { s.rings += 1; if s.rings % 10 < 5 { ctx.after(std.time.millis(1), Lamps.msg_ring()) } }
+    fn rings(s: Lamp) -> u64 { s.rings }
+}
+test "one that is started begins by itself, before anything else, and once" {
+    let p: Pool<Lamps.Msg> = provide { std.sys.Clock.Live, Room.Plain } { pool_new<Lamps.Msg>(10u64, 2u64, Limits {}) }
+    pool_open_all(p)
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let r = fork { pool_run(p) }
+            let a = pool_start_as(p, 1, Lamps.msg_start(3))
+            // It is there already.
+            let _ = pool_start_as(p, 1, Lamps.msg_start(4))
+            assert pool_ask(p, a, Lamps.msg_rings(), std.time.seconds(5)) is .Got(n) && n >= 30 && n <= 35
+            while !(pool_ask(p, a, Lamps.msg_rings(), std.time.seconds(5)) is .Got(35)) { nap(1_000_000u64) }
+            pool_halt(p)
+            std.tasks.Task.join_ok(move r)
+        }
+    }
+    provide { std.sys.Clock.Live, Room.Plain } { pool_drop(move p) }
+}
+prop "one that is started begins by itself in the pretended world, too" {
+    let w: World<Lamps.Msg> = world()
+    let a = w.start(Lamps.msg_start(3))
+    w.run(no_trouble())
+    w.check(w.look(a, Lamps.msg_rings()) == 35, "that it rang five times,")
+}

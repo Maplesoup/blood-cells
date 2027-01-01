@@ -1,0 +1,339 @@
+/// A pretend world for testing actors: one thread, a clock of its own, and mail that `Gen` hands out. Whatever goes
+/// wrong in it can be made to happen again, and Blood looks for a shorter way to it.
+///
+///     @trials(1000)
+///     prop "money always adds up" {
+///         let w: cells.World<Bank.Msg> = cells.world()
+///         w.send(Bank.id(1), Bank.msg_pay(100))
+///         w.send(Bank.id(1), Bank.msg_move(Bank.id(2), Gen.below(150)))
+///         w.run(cells.Trouble { crash: 0 })
+///         w.check(w.look(Bank.id(1), Bank.msg_balance()) + w.look(Bank.id(2), Bank.msg_balance()) == 100, "the money adds up")
+///     }
+///
+/// `blood test` tries a thousand courses of events here, `--trials N` any other number, and `--replay TOKEN` the one that
+/// failed.
+///
+/// What is as in a pool: messages from one actor to another are handled in the order they were
+/// sent, and all else in any; an actor that crashes on a message loses it, what it was sending and its state, and starts
+/// afresh, with what it was started with if that was said, while its other mail waits; whoever asked it hears `Down`. An answer that comes after its time is dropped.
+///
+/// What is not: nobody falls for crashing too often, so a parent is never told of it.
+namespace cells
+
+/// How often things go wrong: one time in so many, or never for 0. A crash happens when a function has finished, which
+/// is the worst time for it. `slow` lets time pass while there is mail to handle, until the next question is too late or
+/// timer rings. `overtake` and `lose` are for actors on several nodes: a message overtakes others of its sender, as
+/// when its actor moves, or is lost, as when a node dies. `steady` never crash. Actors that have not come to rest after `steps` messages fail the
+/// test; for some that never do, such as one that rings every second, `until` says how long to look.
+pub struct Trouble {
+    crash: u64 = 10u64, slow: u64 = 10u64, overtake: u64 = 0u64, lose: u64 = 0u64, steady: Vec<AnyId> = []
+    steps: u64 = 20_000u64, until: Option<std.time.Duration> = .None
+}
+
+/// A world in which nothing goes wrong, though mail still comes in any order.
+pub fn no_trouble() -> Trouble { Trouble { crash: 0u64, slow: 0u64 } }
+
+priv enum Load<M> { Mail { msg: M }, Answer { ticket: u64, answer: Answer }, Job { ticket: u64, raw: RawJob } }
+/// `lane` keeps apart what may overtake each other between the same two: letters, answers, and what the clock sends.
+priv struct Item<M> { from: u64, to: u64, lane: u64, load: Load<M> }
+priv struct Wait<M> { ticket: u64, key: u64, due: u64, otherwise: M, timer: bool = false }
+
+pub struct World<M> {
+    priv states: std.Map<u64, M>, priv mail: Vec<Item<M>>, priv waits: Vec<Wait<M>>
+    priv now: u64 = 0u64, priv tickets: u64 = 0u64, priv events: Vec<str> = [], priv idle_job: bool = false, priv crashes: u64 = 0u64
+    /// Those of `waits` that are for many questions, by their ticket, and what [[World.look]] has been answered.
+    priv groups: std.Map<u64, Group<M>>, priv looked: Option<Answer> = .None
+    /// What started each actor that has to be, for when it crashes.
+    priv begun: std.Map<u64, M>
+    /// The number that the next actor to be started gets.
+    priv born: u64
+    /// What kind those are.
+    priv sorts: std.Map<u64, u64>
+    /// Who watches whom, and what it hears then.
+    priv watches: Vec<(u64, u64, M)> = []
+    /// The children of each parent.
+    priv kids: std.Map<u64, Vec<u64>> = std.Map.new()
+}
+
+pub fn world<M: Protocol + std.Storable + std.Clone>() -> World<M> { World<M> { states: std.Map.new<u64, M>(), mail: [], waits: [], groups: std.Map.new<u64, Group<M>>(), begun: std.Map.new<u64, M>(), born: WORLD_FIRST, sorts: std.Map.new<u64, u64>() } }
+
+/// Sends from outside. It is handled in [[World.run]].
+pub fn World.send<M: Protocol + std.Storable + std.Clone, T>(mut w: World<M>, to: Id<T>, move m: Told<T>) {
+    let data = told_data(move m)
+    let msg: M = read_here(mut data)
+    w.mail.push(Item<M> { from: 0u64, to: key_of(to), lane: 0u64, load: .Mail { msg } })
+}
+
+/// Asks at once and without trouble, to see how things stand. The question can change the actor like any other. If the answer comes
+/// later, whatever is under way goes on until it does, without trouble, too.
+pub fn World.look<M: Protocol + std.Storable + std.Clone, T, R: bind.Pack>(mut w: World<M>, to: Id<T>, move m: Asked<T, R>) -> R {
+    let data = asked_data(move m)
+    let msg: M = Protocol.asked_by(read_here<M>(mut data), Asker { node: 0u64, ticket: LOOK })
+    let raw = w.handle(key_of(to), move msg)
+    let answer: Option<Answer> = .None
+    if move answer_in(mut raw) is .Some(g) { let Given { to: q, answer: a } = move g; if q.ticket == LOOK { answer = .Some(move a) } }
+    w.post(key_of(to), Asker { ticket: LOOK }, move raw)
+    if answer is .None {
+        let t = std.Tape.replaying([])
+        for _ in 0u64..20_000u64 { if w.looked is .Some(_) || !w.step(mut t, no_trouble(), { _job => .None }) { break } }
+        std.mem.swap(mut answer, mut w.looked)
+    }
+    if move answer is .Some(a) { if move opened_any<R>(move a) is .Got(x) { return move x } }
+    corrupt<R>()
+}
+priv const LOOK: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Whether this actor is there: it has been started and has not ended.
+pub fn World.there<M: Protocol + std.Storable + std.Clone, T>(w: World<M>, who: Id<T>) -> bool { w.begun.contains(key_of(who)) }
+
+/// Lets things happen until nothing more would: all mail handled, all questions ended, all timers rung.
+pub fn World.run<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, trouble: Trouble) needs { std.test.Asserts, std.Gen } {
+    w.run_with(trouble, { _job => .None })
+    w.check(!w.idle_job, "that jobs are given to `run_with`, which this test needs instead of `run`,")
+}
+
+/// The same, with jobs done by `work`: `{ job => .Some(Disk.perform(job)) }`.
+pub fn World.run_with<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, trouble: Trouble, work: |RawJob| -> Option<Answer> from {}) needs { std.test.Asserts, std.Gen } {
+    let end = if trouble.until is .Some(d) { w.now + ns_of(d) } else { std.u64.MAX }
+    let (tape, token) = Gen.take_tape()
+    let rests = w.play(mut tape, trouble, end, work)
+    Gen.put_tape(move tape, token)
+    w.check(rests, "coming to rest within ${trouble.steps} messages")
+}
+priv fn World.play<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, mut t: std.Tape, trouble: Trouble, end: u64, work: |RawJob| -> Option<Answer> from {}) -> bool {
+    for _ in 0u64..trouble.steps {
+        if w.mail.len() == 0u64 && w.next_due() > end { w.now = end; return true }
+        if !w.step(mut t, trouble, work) { return true }
+    }
+    false
+}
+priv fn World.next_due<M: Protocol + std.Storable + std.Clone>(w: World<M>) -> u64 { let next = 0u64; for i in 0u64..w.waits.len() { if i == 0u64 || w.waits[i].due < next { next = w.waits[i].due } }; next }
+
+/// How often somebody crashed.
+pub fn World.crashes<M: Protocol + std.Storable + std.Clone>(w: World<M>) -> u64 { w.crashes }
+
+/// Ends the test unless `holds`, and then tells what happened.
+pub fn World.check<M: Protocol + std.Storable + std.Clone>(w: World<M>, holds: bool, what: str) needs { std.test.Asserts } {
+    if !holds { std.test.assert_eq("This does not hold: $what. What happened:\n${w.story()}(The command below finds a shorter way to it with `--engine vm` in place of `--engine native`.)\n", false, true) }
+}
+
+/// What happened so far, a line for each event.
+pub fn World.story<M: Protocol + std.Storable + std.Clone>(w: World<M>) -> str { let s = ""; for e in w.events { s.push(e); s.push("\n") }; s }
+
+/// One in `n`, and never for 0. The tape is at its simplest when it does not happen.
+priv fn bad_luck(mut t: std.Tape, n: u64) -> bool { if n == 0u64 { false } else { let x = t.pick(n); n == 1u64 || x == n - 1u64 } }
+
+priv fn World.step<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, mut t: std.Tape, trouble: Trouble, work: |RawJob| -> Option<Answer> from {}) -> bool {
+    // The first of each two that write to each other, oldest first.
+    let heads: Vec<u64> = []
+    let seen: Vec<(u64, u64, u64)> = []
+    for i in 0u64..w.mail.len() {
+        let who = (w.mail[i].from, w.mail[i].to, w.mail[i].lane)
+        if !seen.contains(who) { seen.push(who); heads.push(i) }
+    }
+    if heads.len() == 0u64 || (w.waits.len() > 0u64 && bad_luck(mut t, trouble.slow)) { return w.pass() }
+    let at = if bad_luck(mut t, trouble.overtake) { t.pick(w.mail.len()) } else { heads[t.pick(heads.len())] }
+    let item = w.mail.remove(at) catch { _ => return false }
+    let Item { from, to, lane, load } = move item
+    let sender = w.name(from)
+    match move load {
+        .Mail { msg } => {
+            let line = "${w.name(to)} <- $sender: ${Protocol.told_as(msg)}"
+            if from != 0u64 && from != to && lane == 0u64 && bad_luck(mut t, trouble.lose) { w.note("$line  LOST"); return true }
+            let q = Protocol.asker(msg)
+            let raw = w.handle(to, move msg)
+            if !steady(trouble, to) && bad_luck(mut t, trouble.crash) {
+                w.note("$line  CRASHED")
+                w.crashes += 1u64
+                let _ = w.states.remove(to)
+                for kid in w.kids.remove(to) ?? [] { w.end(kid) }
+                w.waits.retain { x => !(x.timer && x.key == to) }
+                if q.ticket != 0u64 { w.mail.push(Item<M> { from: to, to: 0u64, lane: 1u64, load: .Answer { ticket: q.ticket, answer: .Down } }) }
+                w.first(to)
+                return true
+            }
+            w.note(line)
+            w.post(to, q, move raw)
+        }
+        .Answer { ticket, answer } => {
+            // Its question goes on, and is too late in the end.
+            if from != 0u64 && ticket != LOOK && bad_luck(mut t, trouble.lose) { w.note("an answer of $sender  LOST"); return true }
+            if ticket == LOOK { w.looked = .Some(move answer); return true }
+            if ticket >= MEMBER {
+                let (g, i) = group_of(ticket)
+                let was: Option<Group<M>> = w.groups.remove(g)
+                let .Some(x) = move was else { w.note("an answer of $sender comes too late"); return true }
+                group_note(mut x, i, move answer)
+                let ends = group_ends(x)
+                w.groups.insert(g, move x)
+                if ends { w.waits.retain { x => x.ticket != g }; w.end_group(from, g, 1u64) }
+                return true
+            }
+            for i in 0u64..w.waits.len() {
+                if w.waits[i].ticket != ticket { continue }
+                let x = w.waits.remove(i) catch { _ => return true }
+                let Wait { key, otherwise, .. } = move x
+                w.mail.push(Item<M> { from, to: key, lane: 1u64, load: .Mail { msg: Protocol.answered(move otherwise, move answer) } })
+                return true
+            }
+            w.note("an answer of $sender comes too late")
+        }
+        .Job { ticket, raw } => {
+            let answer = if bad_luck(mut t, trouble.crash) { w.note("a job of ${w.name(to)}  CRASHED"); Answer.Down } else {
+                w.note("a job of ${w.name(to)} is done")
+                match work(raw) { .Some(a) => a, .None => { w.idle_job = true; Answer.Down } }
+            }
+            w.mail.push(Item<M> { from: to, to: 0u64, lane: 1u64, load: .Answer { ticket, answer } })
+        }
+    }
+    true
+}
+
+/// The ticket of question `i` in group `g`. There are few enough of them here to say so in the number.
+priv fn ticket_in(g: u64, i: u64) -> u64 { MEMBER | (g << 20u64) | i }
+priv const MEMBER: u64 = 0x8000_0000_0000_0000u64
+priv fn group_of(ticket: u64) -> (u64, u64) { ((ticket & (MEMBER - 1u64)) >> 20u64, ticket & NO_MORE) }
+
+priv fn World.end_group<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, from: u64, g: u64, lane: u64) {
+    if move w.groups.remove(g) is .Some(whole) { let (to, msg) = group_told(move whole); w.mail.push(Item<M> { from: if lane == 2u64 { to } else { from }, to, lane, load: .Mail { msg } }) }
+}
+
+/// Lets time pass until something is due.
+priv fn World.pass<M: Protocol + std.Storable + std.Clone>(mut w: World<M>) -> bool {
+    let next = NOBODY
+    for i in 0u64..w.waits.len() { if next == NOBODY || w.waits[i].due < w.waits[next].due { next = i } }
+    if next == NOBODY { return false }
+    let x = w.waits.remove(next) catch { _ => return false }
+    let Wait { key, due, otherwise, ticket } = move x
+    if due > w.now { w.now = due; w.note("-- ${due / 1_000_000u64}ms --") }
+    if w.groups.contains(ticket) { w.end_group(key, ticket, 2u64); return true }
+    // The clock's own lane: what is due first comes first.
+    w.mail.push(Item<M> { from: key, to: key, lane: 2u64, load: .Mail { msg: move otherwise } })
+    true
+}
+
+priv fn World.handle<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, key: u64, move msg: M) -> Outbox<M> {
+    let kind = if is_born(key) { w.sorts.get(key) ?? Protocol.sort(msg) } else { kind_in(key) }
+    let state: M = match move w.states.remove(key) { .Some(s) => move s, .None => Protocol.start<M>(if is_born(key) { kind << 48u64 } else { key }, graft.no_code()) }
+    if Protocol.is_blank(state) && Protocol.begins(msg) && !w.begun.contains(key) { w.begun.insert(key, msg.clone()) }
+    let (out, next) = sent_by(key, mut state, move msg, w.born)
+    w.born = next
+    w.states.insert(key, move state)
+    out
+}
+/// What it sends, and the number that comes after those of the actors it starts.
+priv fn sent_by<M: Protocol + std.Storable + std.Clone>(key: u64, mut state: M, move msg: M, next: u64) -> (Outbox<M>, u64) {
+    let raw = raw_out(Kit { next, asker: Protocol.asker(msg) })
+    Protocol.handle(mut state, key, move msg, mut raw, graft.no_code())
+    let kit = Kit {}
+    let out = outbox_of<M>(move raw, mut kit)
+    let after = kit.next
+    kit_drop(move kit)
+    (move out, after)
+}
+
+/// Puts on its way what an actor sent.
+priv fn World.post<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, from: u64, q: Asker, move sent: Outbox<M>) {
+    let Outbox { one, two, more, step, steps, jobs, answer } = move sent
+    let job_at = 0u64
+    let all: Vec<Step<M>> = []
+    if move step is .Some(s) { all.push(move s) }
+    for s in move steps { all.push(move s) }
+    if move one is .Some(m) { w.letter(from, move m) }
+    if move two is .Some(m) { w.letter(from, move m) }
+    for m in move more { w.letter(from, move m) }
+    for s in move all {
+        match move s {
+            .Mail { mail } => w.letter(from, move mail)
+            .Pay { given } => { let Given { to: who, answer } = move given; w.mail.push(Item<M> { from, to: 0u64, lane: 1u64, load: .Answer { ticket: who.ticket, answer } }) }
+            .Child { mail } => { let all = w.kids.remove(from) ?? []; all.push(mail.key); w.kids.insert(from, all); w.letter(from, move mail) }
+            .Stop { key } => w.end(key)
+            .Watch { key, msg } => if w.begun.contains(key) { w.watches.push((from, key, move msg)) } else { w.mail.push(Item<M> { from: key, to: from, lane: 0u64, load: .Mail { msg } }) }
+            .Ask { ask: a } => {
+                let Ask { what, within, otherwise: plain } = move a
+                let otherwise = if q.ticket != 0u64 { Protocol.asked_by(move plain, q) } else { plain }
+                w.tickets += 1u64
+                let ticket = w.tickets
+                let parts: Vec<(u64, OneOf<M>)> = []
+                let timer = false
+                match move what {
+                    .Wait => timer = true
+                    .Many { parts: many, enough } => {
+                        let whole: Group<M> = group_new(from, move otherwise, many.len(), enough)
+                        let i = 0u64
+                        for x in move many { parts.push((ticket_in(ticket, i), move x)); i += 1u64 }
+                        otherwise = Protocol.blank<M>()
+                        let over = group_ends(whole)
+                        w.groups.insert(ticket, move whole)
+                        if over { w.end_group(from, ticket, 1u64); w.ask_each(from, move parts, mut jobs, mut job_at); continue }
+                    }
+                    .Actor { key, question } => parts.push((ticket, OneOf<M> { ask: .Some((key, move question)) }))
+                    .Job => parts.push((ticket, OneOf<M> { ask: .None }))
+                }
+                w.ask_each(from, move parts, mut jobs, mut job_at)
+                w.waits.push(Wait<M> { ticket, key: from, due: w.now + within, otherwise, timer })
+            }
+        }
+    }
+    if move answer is .Some(g) { let Given { to: who, answer } = move g; if who.ticket != 0u64 { w.mail.push(Item<M> { from, to: 0u64, lane: 1u64, load: .Answer { ticket: who.ticket, answer } }) } }
+}
+priv fn World.end<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, key: u64) {
+    if !w.begun.contains(key) { return }
+    w.note("${w.name(key)} ends")
+    let _ = w.begun.remove(key)
+    let _ = w.states.remove(key)
+    for (by, who, msg) in std.mem.take(mut w.watches) { if who == key { w.mail.push(Item<M> { from: key, to: by, lane: 0u64, load: .Mail { msg: msg.clone() } }) } else { w.watches.push((by, who, msg.clone())) } }
+    for kid in w.kids.remove(key) ?? [] { w.end(kid) }
+}
+/// Puts questions on their way, each with its ticket, and jobs.
+priv fn World.ask_each<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, from: u64, move parts: Vec<(u64, OneOf<M>)>, mut jobs: Vec<RawJob>, mut job_at: u64) {
+    for (ticket, part) in move parts {
+        let OneOf { ask } = move part
+        match move ask {
+            .Some((key, question)) => w.mail.push(Item<M> { from, to: key, lane: 0u64, load: .Mail { msg: Protocol.asked_by(move question, Asker { node: 0u64, ticket }) } })
+            .None => {
+                let j = std.mem.replace(mut jobs[job_at], RawJob { service: 0u64, data: new_parcel() })
+                job_at += 1u64
+                w.mail.push(Item<M> { from: NOBODY - ticket, to: from, lane: 3u64, load: .Job { ticket, raw: move j } })
+            }
+        }
+    }
+}
+
+/// Starts an actor at once and without trouble, from outside, and answers who it is.
+pub fn World.start<M: Protocol + std.Storable + std.Clone, T>(mut w: World<M>, move m: Start<T>) -> Id<T> {
+    let data = start_data(move m)
+    let key = w.born
+    w.born += 1u64
+    w.begin(0u64, key, read_here<M>(mut data))
+    id_at<T>(key)
+}
+/// The same for one that others find by its number: `Kind.at(1, number)`, as all of a world are on machine 1.
+pub fn World.start_as<M: Protocol + std.Storable + std.Clone, T>(mut w: World<M>, number: u64, move m: Start<T>) -> Id<T> {
+    let data = start_data(move m)
+    let key = (next_kind(data) << 48u64) | numbered(1u64, number)
+    w.begin(0u64, key, read_here<M>(mut data))
+    id_at<T>(key)
+}
+/// In a pool an actor starts where it was asked for, so nothing can reach it before that.
+priv fn World.begin<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, from: u64, key: u64, move msg: M) {
+    w.sorts.insert(key, Protocol.sort(msg))
+    w.note("${w.name(key)} <- ${w.name(from)}: ${Protocol.told_as(msg)}")
+    let raw = w.handle(key, move msg)
+    w.post(key, Asker {}, move raw)
+}
+/// One that crashed starts again.
+priv fn World.first<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, key: u64) {
+    let .Some(m) = w.begun.remove(key) else { return }
+    w.begun.insert(key, m.clone())
+    let raw = w.handle(key, move m)
+    w.post(key, Asker {}, move raw)
+}
+priv fn World.letter<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, from: u64, move m: Mail<M>) {
+    let Mail { key, msg } = move m
+    if Protocol.begins(msg) { w.begin(from, key, move msg) } else { w.mail.push(Item<M> { from, to: key, lane: 0u64, load: .Mail { msg } }) }
+}
+priv fn World.note<M: Protocol + std.Storable + std.Clone>(mut w: World<M>, line: str) { w.events.push(line.clone()) }
+priv fn World.name<M: Protocol + std.Storable + std.Clone>(w: World<M>, key: u64) -> str { if key == 0u64 { "outside" } else { "${Protocol.called<M>(w.sorts.get(key) ?? kind_in(key))} ${short_number(number_in(key))}" } }
+priv fn steady(t: Trouble, key: u64) -> bool { for s in t.steady { if any_key(s) == key { return true } }; false }
+priv fn answer_in<M: Protocol + std.Storable>(mut r: Outbox<M>) -> Option<Given> { std.mem.replace(mut r.answer, Option<Given>.None) }

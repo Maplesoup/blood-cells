@@ -1,0 +1,90 @@
+/// A whole system of actors as a program that `release` builds, runs and changes for another: see `pkg/graft`.
+///
+///     pub fn run(seat: graft.Seat) needs { cells.Host } {
+///         cells.system<All>(seat, 100_000u64, cells.Limits {}) { p => .. }
+///     }
+namespace cells
+
+/// What the program that stays gives a system as it starts.
+pub layer cells.Host = { cells.Room.Regions, cells.Watch.Off, cells.Past.None, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.tasks.PoolTasks }
+/// The same without what `graft build` provides itself: `history.Past`.
+pub layer cells.Machine = { cells.Room.Regions, cells.Watch.Off, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Unix.Live, std.tasks.PoolTasks }
+
+// What a system shows in its seat, after what every release does.
+pub const N_GROUPS: u64 = 4u64
+pub const N_ACTORS: u64 = 5u64
+/// Actors that crash on every message, or are down with their family.
+pub const N_DOWN: u64 = 6u64
+/// Messages that could not be delivered or that nobody understands any more, and actors that could not be read.
+pub const N_UNKEPT: u64 = 12u64
+pub const N_LOST: u64 = 7u64
+/// Questions and timers that are still open.
+pub const N_OPEN: u64 = 8u64
+/// Actors that the steps from the release before, or back to it, fail for.
+pub const N_STUCK: u64 = 9u64
+/// How often what runs beside the actors has crashed.
+pub const N_BROKEN: u64 = 11u64
+
+/// What a system of `M` is made of. `graft build` asks for it.
+pub fn told<M: Protocol>() -> graft.Made needs { Past } {
+    let text = ""
+    for (kind, back) in Past.steps() { text.push(if back { "step $kind\n" } else { "step $kind for good\n" }) }
+    text.push(Protocol.record<M>())
+    graft.Made { text, bodies: Protocol.bodies<M>() }
+}
+
+/// Runs `beside`, and once more a second after it has crashed: the actors go on meanwhile.
+priv fn by_the_side<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, w: Wire, s: graft.Seat, broken: std.sync.Atomic<u64>, beside: |Pool<M>| -> () from {}) needs { std.sys.Clock } {
+    // Before it is let in, nobody would answer it.
+    while wire_holds(w) == 0u64 && !pool_over(p) { std.sys.Clock.sleep(std.time.millis(1)) }
+    while !pool_over(p) {
+        if std.tasks.catch_trap({ => beside(p) }) == 0u8 { return }
+        bump(broken, 1u64)
+        for _ in 0u64..100u64 { if !pool_over(p) { std.sys.Clock.sleep(std.time.millis(10)) } }
+    }
+}
+
+/// Runs the actors of `M` in seat `s`, with room for `room` of them, until told to leave and everything has moved. `beside`
+/// runs next to them, for jobs or a web server, and must return once `pool_over`, as `job_run` does. It starts whoever is to be there, with
+/// [[pool_start_as]]: those that the release before had are there already. When it crashes it is run again after a second.
+pub fn system<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(s: graft.Seat, room: u64, limits: Limits, beside: |Pool<M>| -> () from {}) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let code = graft.code_of(graft.seat_code(s))
+    if !Protocol.fits<M>(code) { graft.seat_is(s, graft.SEAT_REFUSED); return }
+    let broken = std.sync.Atomic.new(0u64)
+    let p: Pool<M> = pool_new<M>(room, 0u64, limits, move code)
+    std.sync.Shared.with(p.births) { b => set(b.release, Past.release()) }
+    let w = wire_new(NodeSpec { node: graft.given(s, 0u64), epoch: graft.given(s, 1u64), addr: graft.given(s, 2u64), seed_node: graft.given(s, 3u64), seed_addr: graft.given(s, 4u64) })
+    let up = try {
+        let addr = graft.given(s, 2u64)
+        let udp = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move udp)
+        std.sys.Net.bind(udp, sock(addr))?
+        let tcp = std.sys.Net.listen(sock(addr), std.sys.ListenOptions { backlog: 64 })?
+        defer std.sys.Net.close_quiet(move tcp)
+        graft.seat_is(s, graft.SEAT_AT_WORK)
+        scope {
+            let served = fork { let _ = try serve(p, w, udp, tcp) }
+            let j = fork { by_the_side(p, w, s, broken, beside) }
+            let (still, left) = (0u64, false)
+            while still < 100u64 {
+                std.sys.Clock.sleep(std.time.millis(1))
+                let (lost, _) = wire_lost(w)
+                let stuck = wire_stuck(w)
+                for (i, n) in [(N_STUCK, stuck), (N_GROUPS, wire_holds(w)), (N_ACTORS, pool_actors(p)), (graft.N_CRASHED, pool_crashes(p) + read(broken)), (N_BROKEN, read(broken)), (N_DOWN, pool_ailing(p)), (N_LOST, pool_dead(p) + lost), (N_UNKEPT, pool_unkept(p)), (N_OPEN, pool_pending(p)), (graft.N_DONE, pool_handled(p))] { graft.show(s, i, n) }
+                if !graft.leaving(s) { still = 0u64; continue }
+                if !left { left = true; wire_away(w, true) }
+                // Over a while, as an answer on its way is in none of these.
+                still = if wire_empty(w) && pool_pending(p) == 0u64 && pool_quiet(p) { still + 1u64 } else { 0u64 }
+            }
+            wire_bye(w)
+            std.sys.Clock.sleep(std.time.millis(200))
+            wire_stop(p, w)
+            std.tasks.Task.join_ok(move j)
+            std.tasks.Task.join_ok(move served)
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !up { graft.seat_is(s, graft.SEAT_REFUSED) }
+    pool_drop(move p)
+    wire_drop(move w)
+}

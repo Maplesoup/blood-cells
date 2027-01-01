@@ -1,0 +1,7 @@
+/// For the check scripts of `apps/helix`, `apps/marrow` and `apps/cortex` only.
+Package {
+    name: "poke"
+    src: "."
+    caps: [.Clock, .Fs, .Scheduler]
+    test_caps: [.Env, .Random]
+}

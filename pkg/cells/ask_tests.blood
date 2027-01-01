@@ -1,0 +1,77 @@
+namespace cells
+
+@derive(bind.Pack) pub struct Clerk2 { got: u64, late: u64, down: u64, rang: u64, last: u64, disorder: u64, name: str }
+
+@derive(Jobs)
+pub shareable service Shelf { fn find(n: u64, ms: u64) -> str }
+layer Shelf.Fake: Shelf needs { std.sys.Clock } {
+    fn find(n: u64, ms: u64) -> str { if ms > 0u64 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }; "number $n in the long corridor on the left" }
+}
+
+@derive(Actor)
+pub service Hall {
+    fn start(_me: Id<Clerk2>) -> Clerk2 { Clerk2 { got: 0u64, late: 0u64, down: 0u64, rang: 0u64, last: 0u64, disorder: 0u64, name: "" } }
+    /// Looks `n` up, and asks the next clerk about it.
+    fn look(mut _s: Clerk2, n: u64, ms: u64, mut ctx: Context<Clerk2>) {
+        ctx.run(Shelf.job_find(n, ms), std.time.seconds(60), Hall.then_found())
+        ctx.ask(Hall.at(1, (ctx.me.number + 1u64) % 50u64), Hall.msg_who(n), std.time.seconds(60), Hall.then_heard())
+    }
+    fn who(s: Clerk2, ctx: Context<Clerk2>, n: u64) -> str { "clerk ${ctx.me.number} was asked about $n and is ${s.name}" }
+    // Clerks below 50 crash at random. What became of their questions is counted by one that does not.
+    fn found(mut _s: Clerk2, move reply: Reply<str>, mut ctx: Context<Clerk2>) { ctx.send(Hall.at(1, 100u64 + ctx.me.number), Hall.msg_note(how_ended(reply))) }
+    fn heard(mut _s: Clerk2, move reply: Reply<str>, mut ctx: Context<Clerk2>) { ctx.send(Hall.at(1, 200u64 + ctx.me.number), Hall.msg_note(how_ended(reply))) }
+    fn note(mut s: Clerk2, how: u64) { if how == 0u64 { s.got += 1u64 } else if how == 1u64 { s.late += 1u64 } else { s.down += 1u64 } }
+    fn notes(s: Clerk2) -> (u64, u64, u64) { (s.got, s.late, s.down) }
+    fn remind(mut _s: Clerk2, ms: u64, tag: u64, mut ctx: Context<Clerk2>) { ctx.after(std.time.millis(ms.to_i64()), Hall.msg_ring(tag)) }
+    fn ring(mut s: Clerk2, tag: u64) { if tag < s.last { s.disorder += 1u64 }; s.last = tag; s.rang += 1u64 }
+    fn rings(s: Clerk2) -> (u64, u64) { (s.rang, s.disorder) }
+}
+
+priv fn how_ended(r: Reply<str>) -> u64 { match r { .Got(t) => if t.len > 10u64 { 0u64 } else { 9u64 }, .TooLate => 1u64, .Down => 2u64 } }
+priv fn notes_from(p: Pool<Hall.Msg>, first: u64) -> (u64, u64, u64) needs { Room } {
+    let (a, b, c) = (0u64, 0u64, 0u64)
+    for i in 0u64..50u64 { if pool_ask(p, Hall.at(1, first + i), Hall.msg_notes(), std.time.seconds(60)) is .Got(n) { a += n.0; b += n.1; c += n.2 } }
+    (a, b, c)
+}
+
+test "every question and every job ends in one answer, through crashes of all concerned" (seed: u64) {
+    provide { std.sys.Clock.Live, Shelf.Fake, Room.Chaos(std.sync.Atomic.new((seed + 7u64) * 0xD1B5_4A33u64), 50u64), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ends = local_with(Limits { retry: 0u64, max: 1_000_000_000u64, batch: 3u64 }, { job => Shelf.perform(job) }) { p: Pool<Hall.Msg> =>
+            for i in 0u64..50u64 { for n in [i, 100u64 + i, 200u64 + i] { let _ = pool_start_as(p, n, Hall.msg_start()) } }
+            for i in 0u64..600u64 { pool_send(p, Hall.at(1, i % 50u64), Hall.msg_look(i, if i % 50u64 == 7u64 { 3u64 } else { 0u64 })) }
+            settle(p)
+            let left = pool_pending(p)
+            (notes_from(p, 100u64), notes_from(p, 200u64), left)
+        }
+        let (jobs, asks, pending) = ends
+        // A crash on the way loses what it was handling, and nothing else: about a quarter each time.
+        assert pending == 0u64 && jobs.1 == 0u64 && jobs.2 == 0u64 && jobs.0 > 200u64 && jobs.0 < 500u64
+        assert asks.1 == 0u64 && asks.2 > 20u64 && asks.0 > 150u64 && asks.0 + asks.2 < 500u64
+    }
+}
+
+test "without crashes every question is answered" (seed: u64) {
+    let _ = seed
+    provide { std.sys.Clock.Live, Shelf.Fake, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (jobs, asks) = local_with(Limits { batch: 3u64 }, { job => Shelf.perform(job) }) { p: Pool<Hall.Msg> =>
+            for i in 0u64..50u64 { for n in [i, 100u64 + i, 200u64 + i] { let _ = pool_start_as(p, n, Hall.msg_start()) } }
+            for i in 0u64..600u64 { pool_send(p, Hall.at(1, i % 50u64), Hall.msg_look(i, 0u64)) }
+            settle(p)
+            (notes_from(p, 100u64), notes_from(p, 200u64))
+        }
+        assert jobs == (600u64, 0u64, 0u64) && asks == (600u64, 0u64, 0u64)
+    }
+}
+
+test "timers ring once each and in order" (seed: u64) {
+    let _ = seed
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rings = local(Limits {}) { p: Pool<Hall.Msg> =>
+            let _ = pool_start_as(p, 1u64, Hall.msg_start())
+            for i in 0u64..20u64 { pool_send(p, Hall.at(1, 1u64), Hall.msg_remind(40u64 - i * 2u64, 40u64 - i * 2u64)) }
+            settle(p)
+            pool_ask(p, Hall.at(1, 1u64), Hall.msg_rings(), std.time.seconds(5))
+        }
+        assert rings is .Got(r) && r.0 == 20u64 && r.1 == 0u64
+    }
+}

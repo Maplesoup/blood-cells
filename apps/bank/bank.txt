@@ -1,0 +1,62 @@
+namespace bank
+
+@derive(bind.Pack) pub struct Place { street: str, city: str, post: str }
+@derive(bind.Pack) pub struct Acc { paid: u64 = 0, currency: str, ref: str = "", payments: u64 = 0, homes: Vec<Place> = [], main: Place }
+
+@derive(cells.Actor)
+pub service Bank {
+    fn start(me: cells.Id<Acc>) -> Acc { Acc { currency: "GBP", ref: "account number ${me.number}", homes: [Place { street: "High Street ${me.number}", city: "Leeds", post: "LS1" }], main: Place { street: "Low Street", city: "York", post: "YO1" } } }
+    fn pay(mut s: Acc, n: u64) { s.paid += n; s.payments += 1 }
+    fn balance(s: Acc) -> u64 { s.paid }
+    fn rename(mut s: Acc, move ref: str) { s.ref = move ref }
+    fn home(s: Acc) -> str { "${s.homes[0].street}, ${s.homes[0].city} ${s.homes[0].post}; ${s.ref}; ${s.currency}" }
+}
+
+@derive(bind.Pack) pub struct Desk { asked: u64 = 0, x: u64 = 0, silent: u64 = 0, going: bool = false }
+/// Pays and asks all the time, so that something is always under way.
+@derive(cells.Actor)
+pub service Till {
+    fn start(me: cells.Id<Desk>) -> Desk { Desk { x: me.number * 7919 + 1 } }
+    /// Every release asks for it, and one time counts.
+    fn open(mut s: Desk, mut ctx: cells.Context<Desk>) { if !s.going { s.going = true; ctx.send(ctx.me, Till.msg_go(LEFT)) } }
+    fn go(mut s: Desk, left: u64, mut ctx: cells.Context<Desk>) {
+        s.x = (s.x * 48_271u64) % 2_147_483_647u64
+        let who = Bank.at(s.x / 5_000u64 % ON + 1, s.x % 5_000u64)
+        ctx.send(who, Bank.msg_pay(1u64))
+        ctx.ask(who, Bank.msg_balance(), std.time.seconds(20), Till.then_told(left))
+    }
+    fn told(mut s: Desk, r: cells.Reply<u64>, left: u64, mut ctx: cells.Context<Desk>) {
+        if r is .Got(_) { s.asked += 1 } else { s.silent += 1 }
+        if left > 0 { ctx.after(std.time.millis(2), Till.msg_go(left - 1)) }
+    }
+    fn tally(s: Desk) -> (u64, u64) { (s.asked, s.silent) }
+}
+
+@derive(cells.Kinds) pub enum All { Bank(Bank.Msg), Till(Till.Msg) }
+
+pub fn run(seat: graft.Seat) needs { cells.Host } { cells.system<All>(seat, 20_000u64, cells.Limits {}) { p => begin(p) } }
+/// Each machine has accounts and tills, and the tills open once all machines have theirs. Whichever release is asked to, by a file with its number, counts it all.
+fn begin(p: cells.Pool<All>) needs { std.sys.Fs, std.sys.Clock, cells.Room } {
+    for i in 0u64..5_000u64 { let _ = cells.pool_start_as(p, i, Bank.msg_start()) }
+    for m in 1..ON + 1 { while !cells.pool_over(p) && !(cells.pool_ask(p, Bank.at(m, 4_999u64), Bank.msg_balance(), std.time.seconds(1)) is .Got(_)) { std.sys.Clock.sleep(std.time.millis(20)) } }
+    for i in 0u64..200u64 { let t = cells.pool_start_as(p, i, Till.msg_start()); cells.pool_send(p, t, Till.msg_open()) }
+    while !cells.pool_over(p) {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let want = std.sys.Fs.read_text("count") ?? { continue }
+        if want != "$ME" { continue }
+        let _ = try std.sys.Fs.remove("count")
+        let (paid, asked, silent, homes) = (0u64, 0u64, 0u64, 0u64)
+        for m in 1..ON + 1 {
+            for i in 0u64..200u64 { if cells.pool_ask(p, Till.at(m, i), Till.msg_tally(), std.time.seconds(5)) is .Got(t) { asked += t.0; silent += t.1 } }
+            for i in 0u64..5_000u64 {
+                if cells.pool_ask(p, Bank.at(m, i), Bank.msg_balance(), std.time.seconds(5)) is .Got(n) { paid += n }
+                if cells.pool_ask(p, Bank.at(m, i), Bank.msg_home(), std.time.seconds(5)) is .Got(h) { if h == "High Street $i, Leeds unknown; account number $i; GBP" { homes += 1u64 } }
+            }
+        }
+        let _ = try std.sys.Fs.write("counted", std.bytes.of_str("paid $paid answered $asked silent $silent homes $homes"))
+    }
+}
+const ME: u64 = 2u64
+/// How many machines there are, and how often each till pays after the first time.
+const ON: u64 = 1u64
+const LEFT: u64 = 1_999u64

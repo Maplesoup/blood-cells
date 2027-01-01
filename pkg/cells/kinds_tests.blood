@@ -1,0 +1,116 @@
+namespace cells
+
+/// Shops and their customers are different kinds of actor, with a guild that looks after some of the shops.
+@derive(bind.Pack) pub struct Store { price: u64, count: u64, waiting: Vec<Id<Purchaser>>, note: str }
+@derive(bind.Pack) pub struct Purchaser { cash: u64, got: u64, called: u64, last: str }
+@derive(bind.Pack) pub struct Guild { fell: Vec<AnyId>, shops: Vec<Id<Store>> }
+
+@derive(Actor)
+pub service Outlet {
+    fn start(me: Id<Store>) -> Store { Store { price: 5u64, count: me.number % 10u64, waiting: [], note: "" } }
+    fn supply(mut s: Store, count: u64, mut ctx: Context<Store>) {
+        s.count += count
+        for w in s.waiting { ctx.send(w, Client.msg_come("there is more of what you wanted, come and see")) }
+        s.waiting = []
+    }
+    /// One item, if `who` can pay. Whoever comes too early is called when there is more.
+    fn sell(mut s: Store, who: Id<Purchaser>, pays: u64) -> Option<u64> {
+        if s.count == 0u64 { s.waiting.push(who); return .None }
+        if pays < s.price { return .None }
+        s.count -= 1u64
+        .Some(s.price)
+    }
+    fn left(s: Store) -> u64 { s.count }
+    fn crash(mut s: Store) { s.count = 0u64 }
+}
+
+@derive(Actor)
+pub service Client {
+    fn start(_me: Id<Purchaser>) -> Purchaser { Purchaser { cash: 100u64, got: 0u64, called: 0u64, last: "" } }
+    fn buy(s: Purchaser, shop: Id<Store>, mut ctx: Context<Purchaser>) {
+        ctx.ask(shop, Outlet.msg_sell(ctx.me, s.cash), std.time.seconds(5), Client.then_bought(shop))
+    }
+    fn bought(mut s: Purchaser, reply: Reply<Option<u64>>, _shop: Id<Store>) { if reply is .Got(.Some(p)) { s.cash -= p; s.got += 1u64 } }
+    fn come(mut s: Purchaser, move text: str) { s.called += 1u64; s.last = move text }
+    fn look(s: Purchaser) -> (u64, u64, u64) { (s.cash, s.got, s.called) }
+    fn last(s: Purchaser) -> str { s.last.clone() }
+}
+
+@derive(Actor)
+pub service Union {
+    fn start(_me: Id<Guild>, mut ctx: Context<Guild>) -> Guild { Guild { fell: [], shops: [ctx.start(Outlet.msg_start()) for _ in 0u64..2u64] } }
+    fn family() -> Family { Family { how: .All } }
+    fn shops(s: Guild) -> Vec<Id<Store>> { s.shops.clone() }
+    fn child_fell(mut s: Guild, child: AnyId) { s.fell.push(child) }
+    fn fell(s: Guild) -> Vec<AnyId> { s.fell.clone() }
+}
+
+@derive(Kinds) pub enum Square { Outlet(Outlet.Msg), Client { it: Client.Msg }, Union(Union.Msg) }
+
+/// Crashes the first handlers of those without a number, as many as `ill` says.
+layer Room.Once(ill: Vec<std.sync.Atomic<u64>>): Room needs { std.sys.Clock } {
+    fn table(_n: u64) -> u64 { 0u64 }
+    fn done(_first: u64, _n: u64) {}
+    fn enter(_id: u64) {}
+    fn leave() {}
+    fn detach(_xs: [u8]) {}
+    fn adopt(_id: u64, _xs: [u8]) {}
+    fn kill(_id: u64) {}
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> u64 { std.time.wall_ns().to_u64() }
+    fn fault(key: u64) -> bool { if key > 1_000u64 && read(ill[0u64]) > 0u64 { lower(ill[0u64], 1u64); return true }; false }
+}
+
+const SOON: std.time.Duration = std.time.seconds(5)
+
+test "actors of different kinds ask and tell each other, and may share a number" {
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (look, last, left) = local(Limits {}) { town: Pool<Square> =>
+            let _ = pool_start_as(town, 10u64, Outlet.msg_start())
+            let _ = pool_start_as(town, 10u64, Client.msg_start())
+            pool_send(town, Client.at(1, 10u64), Client.msg_buy(Outlet.at(1, 10u64)))
+            settle(town)
+            pool_send(town, Outlet.at(1, 10u64), Outlet.msg_supply(3u64))
+            settle(town)
+            pool_send(town, Client.at(1, 10u64), Client.msg_buy(Outlet.at(1, 10u64)))
+            settle(town)
+            (pool_ask(town, Client.at(1, 10u64), Client.msg_look(), SOON), pool_ask(town, Client.at(1, 10u64), Client.msg_last(), SOON), pool_ask(town, Outlet.at(1, 10u64), Outlet.msg_left(), SOON))
+        }
+        assert look is .Got((95, 1, 1)) && left is .Got(2)
+        assert last is .Got(t) && t == "there is more of what you wanted, come and see"
+    }
+}
+
+test "a parent of one kind restarts kids of another" {
+    let ill = atomics(1u64)
+    provide { std.sys.Clock.Live, Room.Once(ill), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (before, after_it, fell) = local(Limits {}) { town: Pool<Square> =>
+            let _ = pool_start_as(town, 1u64, Union.msg_start())
+            let shops = if pool_ask(town, Union.at(1, 1u64), Union.msg_shops(), SOON) is .Got(v) { v.clone() } else { [] }
+            for s in shops { pool_send(town, s, Outlet.msg_supply(100u64)) }
+            settle(town)
+            let before = pool_ask(town, shops[1], Outlet.msg_left(), SOON)
+            set(ill[0u64], 1u64)
+            pool_send(town, shops[0], Outlet.msg_crash())
+            settle(town)
+            (before, pool_ask(town, shops[1], Outlet.msg_left(), SOON), if pool_ask(town, Union.at(1, 1u64), Union.msg_fell(), SOON) is .Got(l) { "${l.len()} ${l.len() > 0u64 && l[0u64] == any(shops[0])}" } else { "none" })
+        }
+        assert before is .Got(b) && after_it is .Got(n) && b == n + 100u64
+        std.test.assert_eq(fell, fell == "1 true", true)
+    }
+}
+
+test "messages and states of every kind survive being packed" {
+    let m: Square = .Client { it: .come { text: "a text that is too long to be kept inside of its message" } }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(m, mut bytes.items)
+    let s: Square = .Outlet(.state__ { it: [Store { price: 5u64, count: 7u64, waiting: [], note: "" }] })
+    bind.Pack.pack(s, mut bytes.items)
+    let r = bind.reader(bytes.view_of())?
+    let one: Square = bind.Pack.unpack(bytes.view_of(), mut r)?
+    let two: Square = bind.Pack.unpack(bytes.view_of(), mut r)?
+    assert one is .Client { it: .come { text } } && text == "a text that is too long to be kept inside of its message"
+    assert two is .Outlet(.state__ { it }) && it[0u64].count == 7u64
+    let b = Protocol.buffer(m)
+    assert b is .Some(x) && x.len() == 56u64
+}

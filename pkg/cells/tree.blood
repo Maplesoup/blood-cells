@@ -1,0 +1,171 @@
+/// Trees of actors: who looks after whom, and what happens when one falls.
+///
+///     // In a service `Shop`:
+///     fn start(_me: cells.Id<Till>, mut ctx: cells.Context<Till>) -> Till { Till { clerk: ctx.start(Clerks.msg_start("Ann")) } }
+///     // Only if more than the one that fell is to start afresh:
+///     fn family() -> cells.Family { cells.Family { how: .All } }
+///
+/// An actor that crashes starts afresh by itself and stays who it is. If a child does that more than `Limits.max` times in a row it has fallen, and its parent hears of it in
+/// `child_fell` and has others start afresh, too, as its `family` says. A parent whose children fall too often falls itself, and its own parent sees to that. One that has
+/// no parent starts afresh after a moment.
+///
+/// Whoever starts afresh, having crashed or been told to, has lost what it knew. So its children are stopped and its timers are gone, and `start` is called again, which starts new ones.
+///
+/// All of a tree are in the same shard, and so always in the same program. Whoever wants something of another actor leaves an order with it, and a worker carries that out
+/// when it comes to that actor.
+namespace cells
+
+/// What a parent has start afresh when a child falls: that child, every child, or that child and those started after it.
+@derive(Copy, Eq) pub enum How { One, All, Rest }
+
+/// How an actor looks after its children. More than `max` falls within `window` and it falls itself.
+pub struct Family { how: How = .One, max: u64 = 3u64, window: std.time.Duration = std.time.seconds(5) }
+
+/// What somebody wants of an actor that may be on another machine.
+@derive(Copy, bind.Pack) pub enum Call {
+    Stop { key: u64 }
+    /// `by` is to hear when `key` is no more.
+    Watch { key: u64, by: u64 }
+    /// `who` is no more, and `key` wants to know.
+    Gone { key: u64, who: u64 }
+}
+priv fn called(c: Call) -> u64 { match c { .Stop { key } => key, .Watch { key, .. } => key, .Gone { key, .. } => key } }
+
+// In a `Kept`: whether it has a state, or is to start afresh.
+priv const LIVE: u64 = 0u64
+priv const BLANK: u64 = 3u64
+
+// Orders. A greater one takes the place of a lesser one.
+priv const NONE: u64 = 0u64
+/// Start afresh.
+priv const RESTART: u64 = 1u64
+/// The same, and have the parent hear of it.
+priv const FALL: u64 = 2u64
+/// End for good, see [[end]].
+priv const STOP: u64 = 3u64
+
+/// How long one that has no parent waits before it tries again what it crashed on.
+priv const REST_NS: u64 = 1_000_000_000u64
+
+priv fn place_of<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, key: u64) -> u64 { p.doors[shard_of(key)].with { mut d => d.map.get(key) ?? NOBODY } }
+
+/// Sees to `c` here if the actor is here, or passes it on.
+pub fn call<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, c: Call) {
+    let key = called(c)
+    let (here, open) = p.doors[shard_of(key)].with { mut d =>
+        let i = d.map.get(key) ?? NOBODY
+        if i != NOBODY { if c is .Watch { by, .. } { p.slots[i].book.with { mut b => if !b.watchers.contains(by) { b.watchers.push(by) } } } }
+        (i, d.open)
+    }
+    if here == NOBODY && (!open || elsewhere(p, key) != 0u64) { let _ = p.calls_away.try_send(c); return }
+    match c {
+        .Stop { .. } => order(p, outside(p), key, STOP)
+        .Watch { by, .. } => if here == NOBODY { call(p, .Gone { key: by, who: key }) }
+        .Gone { who, .. } => if here != NOBODY { tell_gone(p, here, { x => x == who }) }
+    }
+}
+
+/// Has the actor `key` do `what` once it is done with the message it is at, if it is there.
+priv fn order<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, key: u64, what: u64) {
+    let shard = shard_of(key)
+    let i = p.doors[shard].with { mut d =>
+        let i = d.map.get(key) ?? NOBODY
+        if i != NOBODY {
+            // It counts as a message, so that the shard goes nowhere before.
+            bump(p.busy[shard], 1u64)
+            loop {
+                let was = read(p.slots[i].order)
+                if was >= what { lower(p.busy[shard], 1u64); break }
+                if turned(p.slots[i].order, was, what) { if was != NONE { lower(p.busy[shard], 1u64) }; break }
+            }
+        }
+        i
+    }
+    // Whoever is at work there looks for orders before it rests, and again after that: see [[rest]].
+    if i != NOBODY && Mailbox.claim<Mail<M>, Option<Seat<M>>>(p.slots[i].mail) { enqueue(p, lane, i) }
+}
+
+// ---- For the owner of a place ----
+
+/// Carries out an order. `true`: nobody has this place any more.
+priv fn obey<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, i: u64) -> bool needs { Room } {
+    let order = swapped(p.slots[i].order, NONE)
+    if order == NONE { return false }
+    let shard = peek(p.slots[i].shard)
+    if order == STOP { end(p, lane, i); lower(p.busy[shard], 1u64); return true }
+    let seat = Mailbox.swap_own<Mail<M>, Option<Seat<M>>>(p.slots[i].mail, .None)
+    // If the release that is on trial is taken back, none of this has happened.
+    let safe: Vec<u8> = []
+    if read(p.trial) != 0u64 { if seat is .Some(at) { bind.Pack.pack(at.state, mut safe.items) } }
+    let _ = move seat
+    Room.kill(p.base + i)
+    well_again(p, i)
+    let sup = p.slots[i].book.with { mut s => s.crashes = 0u64; s.since = 0u64; if s.safe.len() == 0u64 { s.safe = safe.clone() }; s.fell = s.safe.len() > 0u64; s.parent }
+    put(p.slots[i].version, peek(p.slots[i].version) + 1u64)
+    afresh(p, lane, i, order == RESTART || sup != 0u64)
+    if order == FALL && sup != 0u64 { fell(p, lane, i, sup) }
+    lower(p.busy[shard], 1u64)
+    false
+}
+
+/// The actor in place `i` has lost its state: its children go, and it starts again, now or after a rest that nobody has to wait for.
+priv fn afresh<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, i: u64, now: bool) needs { Room } {
+    put(p.slots[i].life, peek(p.slots[i].life) + 1u64)
+    stop_kids(p, lane, i)
+    if move starter(p, i) is .Some(m) {
+        if now { to_front(p, i, move m) } else { bump(p.far, 1u64); let _ = open_ticket(p, REST_NS, Ticket<M> { key: peek(p.slots[i].key), msg: .Some(move m), hall: FAR, life: peek(p.slots[i].life) + 1u64 }) }
+    }
+}
+/// Has one that came here without a state start.
+priv fn rouse<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, i: u64) { if move starter(p, i) is .Some(m) { tell(p, read(p.slots[i].key), move m) } }
+priv fn stop_kids<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, i: u64) { for kid in p.slots[i].book.with({ mut b => let all = in_order(b.kids); if all.len() > 0u64 { b.kids = std.Map.new<u64, u64>() }; all }) { order(p, lane, kid, STOP) } }
+priv fn to_front<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, i: u64, move m: M) {
+    p.slots[i].book.with { mut b => b.first = true }
+    bump(p.busy[peek(p.slots[i].shard)], 1u64)
+    Mailbox.put_back<Mail<M>, Option<Seat<M>>>(p.slots[i].mail, Mail<M> { key: peek(p.slots[i].key), msg: move m })
+}
+
+/// The actor in place `i` has fallen, and `sup` is its parent.
+priv fn fell<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, i: u64, sup: u64) needs { Room } {
+    let key = peek(p.slots[i].key)
+    let at = place_of(p, sup)
+    if at == NOBODY { return }
+    let kind = kind_key(p, at)
+    let f = Protocol.family<M>(kind, p.code)
+    let now = Room.now()
+    let (many, others) = p.slots[at].book.with { mut b =>
+        b.falls.retain { t => now - t < ns_of(f.window) }
+        b.falls.push(now)
+        let out: Vec<u64> = []
+        let many = b.falls.len() > f.max
+        if many { b.falls = [] } else {
+            let on = f.how == .All
+            for k in in_order(b.kids) { if k == key { if f.how == .Rest { on = true } } else if on { out.push(k) } }
+        }
+        (many, out)
+    }
+    if many { order(p, lane, sup, FALL); return }
+    if move Protocol.child_fell<M>(kind, key, p.code) is .Some(m) { tell(p, sup, move m) }
+    for k in others { order(p, lane, k, RESTART) }
+}
+
+/// A key that says of what kind the actor in place `i` is. That of one without a number does not.
+priv fn kind_key<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, i: u64) -> u64 {
+    let key = peek(p.slots[i].key)
+    if !is_born(key) { return key }
+    if move state_from<M>(begun_of(p, i)) is .Some(m) { Protocol.sort(m) << 48u64 } else { 0u64 }
+}
+
+/// As they were started.
+priv fn in_order(kids: std.Map<u64, u64>) -> Vec<u64> { let all = kids.entries(); all.sort_by { a, b => a.1.cmp(b.1) }; [k for (k, _) in all] }
+
+/// Starts a child of the actor `me`.
+priv fn bear<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, me: u64, key: u64, move msg: M) {
+    let shard = shard_of(key)
+    let (how, i) = admit(p, shard, key, true)
+    if how != 1u64 { bump(p.dead, 1u64); drop_message(p, move msg); return }
+    p.slots[i].book.with { mut b => b.parent = me }
+    let at = place_of(p, me)
+    if at != NOBODY { p.slots[at].book.with { mut b => b.births += 1u64; let _ = b.kids.insert(key, b.births) } }
+    if Mailbox.send<Mail<M>, Option<Seat<M>>>(p.slots[i].mail, Mail<M> { key, msg }, p.limits.cap) is .Wake { enqueue(p, lane, i) }
+}

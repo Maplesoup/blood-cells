@@ -1,0 +1,104 @@
+/// Where BEAM is slow: arithmetic loops, arrays written in place, and handing data to C and back.
+namespace actorlab
+
+pub shareable extern service Native {
+    fn clock() -> u64 = "actorlab_now"
+    fn record(kind: u64, ns: u64, value: f64) = "actorlab_record"
+    fn add(a: u64, b: u64) -> u64 = "actorlab_c_add"
+    fn sum(xs: [f64]) -> f64 = "actorlab_c_sum"
+    fn scale(mut xs: [f64], by: f64) = "actorlab_c_scale"
+}
+
+/// Total escape-time iterations over an `n` by `n` grid.
+priv fn mandel(n: u64, max: u64) -> u64 {
+    let total = 0u64
+    for py in 0u64..n {
+        for px in 0u64..n {
+            let cr: f64 = px.to_f64() / n.to_f64() * 3.0 - 2.0
+            let ci: f64 = py.to_f64() / n.to_f64() * 2.0 - 1.0
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let k = 0u64
+            while k < max && x * x + y * y <= 4.0 {
+                let t: f64 = x * x - y * y + cr
+                y = 2.0 * x * y + ci
+                x = t
+                k += 1u64
+            }
+            total += k
+        }
+    }
+    total
+}
+
+priv fn matmul(n: u64) -> f64 {
+    let a: Vec<f64> = [(i % 7u64).to_f64() + 0.5 for i in 0u64..n * n]
+    let b: Vec<f64> = [(i % 5u64).to_f64() + 0.25 for i in 0u64..n * n]
+    let c: Vec<f64> = [0.0 for _ in 0u64..n * n]
+    for i in 0u64..n {
+        for k in 0u64..n {
+            let r = a[i * n + k]
+            for j in 0u64..n { c[i * n + j] = c[i * n + j] + r * b[k * n + j] }
+        }
+    }
+    let s: f64 = 0.0
+    for v in c { s += v }
+    s
+}
+
+priv fn sieve(n: u64) -> u64 {
+    let composite: Vec<u8> = [0u8 for _ in 0u64..n + 1u64]
+    let count = 0u64
+    for i in 2u64..n + 1u64 {
+        if composite[i] == 0u8 {
+            count += 1u64
+            let j = i * i
+            while j <= n { composite[j] = 1u8; j += i }
+        }
+    }
+    count
+}
+
+/// The 59-bit generator the Elixir side uses, so neither needs a bignum.
+priv fn mix(steps: u64) -> u64 {
+    let x = 0x9E37_79B9u64
+    for _ in 0u64..steps {
+        x = x ^ ((x & 0x3FFF_FFFF_FFFFu64) << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ ((x & 0x3FF_FFFF_FFFFu64) << 17u64)
+    }
+    x
+}
+
+@export("actorlab_crunch") pub fn actorlab_crunch() {
+    provide { Native } {
+        let t = Native.clock()
+        let m = mandel(400u64, 200u64)
+        Native.record(0u64, Native.clock() - t, m.to_f64())
+        t = Native.clock()
+        let p = matmul(256u64)
+        Native.record(1u64, Native.clock() - t, p)
+        t = Native.clock()
+        let s = sieve(2_000_000u64)
+        Native.record(2u64, Native.clock() - t, s.to_f64())
+        t = Native.clock()
+        let x = mix(20_000_000u64)
+        Native.record(3u64, Native.clock() - t, (x % 1_000_003u64).to_f64())
+        t = Native.clock()
+        let acc = 0u64
+        for i in 0u64..10_000_000u64 { acc = Native.add(acc, i) }
+        Native.record(4u64, Native.clock() - t, acc.to_f64())
+        let xs: Vec<f64> = [(i % 1000u64).to_f64() + 0.5 for i in 0u64..1_000_000u64]
+        t = Native.clock()
+        let total = Native.sum(xs)
+        Native.record(5u64, Native.clock() - t, total)
+        t = Native.clock()
+        Native.scale(mut xs, 2.0)
+        let last = xs[999_999]
+        Native.record(6u64, Native.clock() - t, last)
+        t = Native.clock()
+        let own: f64 = 0.0
+        for v in xs { own += v }
+        Native.record(7u64, Native.clock() - t, own)
+    }
+}

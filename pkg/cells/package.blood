@@ -1,0 +1,7 @@
+Package {
+    name: "cells"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "graft" }]
+    ffi: Ffi { symbols: ["cells_*"] }
+}

@@ -1,0 +1,740 @@
+/// A pool on a real network. Membership goes over UDP and opens no connection. Messages go over TCP, one
+/// connection each way per pair of nodes that talk, opened by the first message and closed when idle.
+/// Numbering lives in the cluster core, so a connection may come and go without losing or doubling any.
+///
+///     let p = cells.pool_new<Tally, Note>(..)
+///     let w = cells.wire_new(cells.NodeSpec { .. })
+///     fork { cells.serve(p, w, udp, tcp)? }
+///     cells.tell(p, key, note)        // wherever `key` lives
+///
+/// No thread waits for one connection. Whoever has something to send writes it himself, one guest after another
+/// watches everything that comes in ([[guest_loop]]), and what takes waiting on the way out is for [[dial_loop]].
+namespace cells
+
+/// Lanes: one for each number that a node can have.
+priv const LANES: u64 = 512u64
+/// Connections that others opened.
+priv const CHAIRS: u64 = 1024u64
+priv const IDLE_NS: u64 = 30_000_000_000u64
+/// Bytes one write gathers.
+priv const GATHER: u64 = 262_144u64
+
+/// Messages for node `s` wait in `lanes[s]`; `at[s]` is its address.
+pub struct Wire {
+    core: std.sync.Mutex<Grid>
+    at: Vec<std.sync.Atomic<u64>>
+    lanes: Vec<std.sync.Channel<Vec<u8>>>
+    /// The connection of each lane. Whoever has its pen writes, and before leaving looks for more to write: so
+    /// one who finds the pen taken may go, having left its frames in the lane first.
+    pens: Vec<std.sync.Mutex<Pen>>
+    /// Lanes that need more than a quick write: to connect, to wait for room, or to start over.
+    bells: std.sync.Channel<u64>
+    dialer: std.sync.Mutex<Option<std.sys.Waker>>
+    /// Connections that others opened. Only the guest who has the `watch` touches them: its number and one, or 0 when it
+    /// is for whoever comes next, who is called through `guests`. `spare` counts those who would come.
+    chairs: Vec<std.sync.Mutex<Chair>>
+    free: std.sync.Channel<u64>
+    watch: std.sync.Atomic<u64>
+    guests: std.sync.Channel<u64>
+    spare: std.sync.Atomic<u64>
+    /// The oldest release that runs anywhere, as of the last tick.
+    oldest: std.sync.Atomic<u64>
+    seed: (u64, u64)
+}
+
+/// A connection someone else opened, with what has been read of it.
+pub struct Chair { fd: Option<std.os.Fd> = .None, buf: std.bytes.Bytes }
+
+/// `rest` was taken from the lane and not yet written. With `handed`, [[dial_loop]] sees to it as soon as it can.
+pub struct Pen { fd: Option<std.os.Fd> = .None, rest: Vec<u8> = [], broken: bool = false, handed: bool = false, used: u64 = 0u64 }
+
+/// Some lanes.
+@derive(Copy) priv struct Marks { bits: [u64; 8] = [0u64; 8] }
+
+/// `epoch` must grow with every start of the same node, as the time does. `addr` is `ipv4 << 16 | port`.
+/// `schema` names the types: only like joins like. `window` is how
+/// many messages may be on their way to one node: a longer way needs more, and a death can cost as many.
+@derive(Copy) pub struct NodeSpec { node: u64, epoch: u64, addr: u64, seed_node: u64 = 0u64, seed_addr: u64 = 0u64, schema: u64 = 1u64, window: u64 = WINDOW }
+
+/// What a node tells of itself.
+pub shareable service Watch { fn note(what: Notice) }
+@derive(Copy) pub enum Notice { Up { node: u64 }, Down { node: u64 }, Connected { node: u64 }, Ended { node: u64 } }
+pub layer Watch.Off: Watch { fn note(_what: Notice) {} }
+
+/// What this program knows of the release before it. `graft build` writes the layer, into `history/past.blood`.
+pub shareable service Past default Past.None {
+    /// The number of this release, 0 for a program that is only ever stopped and started.
+    fn release() -> u64
+    /// Which release came before, by what it was made of: see `made_of` in `pkg/graft`. 0 if none did.
+    fn after() -> u64
+    /// A state or a message as release `from` wrote it, in the words of release `to`. `.None` when that has none for it.
+    fn turned(from: u64, to: u64, bytes: [u8]) -> Option<Vec<u8>>
+    /// The kinds of actor whose state has changed since the release before, by their number, and which can be taken back.
+    fn steps() -> Vec<(u64, bool)>
+    /// The kinds that the release before does not have.
+    fn fresh() -> Vec<u64> { [] }
+}
+pub layer Past.None: Past {
+    fn release() -> u64 { 0u64 }
+    fn after() -> u64 { 0u64 }
+    fn turned(_from: u64, _to: u64, _bytes: [u8]) -> Option<Vec<u8>> { .None }
+    fn steps() -> Vec<(u64, bool)> { [] }
+}
+
+/// Bytes with nothing in them stay so.
+priv fn turned_or_none(from: u64, to: u64, bytes: Vec<u8>) -> Option<Vec<u8>> needs { Past } { if bytes.len() == 0u64 { return .Some([]) }; Past.turned(from, to, bytes.view_of()) }
+
+priv fn all_turned(from: u64, to: u64, all: Vec<(u64, Vec<u8>)>) -> Option<Vec<(u64, Vec<u8>)>> needs { Past } { let out: Vec<(u64, Vec<u8>)> = []; for (who, b) in all { out.push((who, turned_or_none(from, to, b) ?? { return .None })) }; .Some(out) }
+
+/// `k` in the words of this release. `.None` when it has none for it.
+priv fn as_mine(move k: Kept) -> Option<Kept> needs { Past } {
+    let me = Past.release()
+    if k.release == me { return .Some(k) }
+    let (from, state, begun, watching) = if k.release < me { (k.release, k.state.clone(), k.begun.clone(), k.watching.clone()) } else if k.before is .Some(b) { (b.release, b.state.clone(), b.begun.clone(), b.watching.clone()) } else { return .None }
+    // One that is down there may be well here.
+    let what = if state.len() == 0u64 { BLANK } else { LIVE }
+    if from == me { return .Some(Kept { version: k.version, what, state, begun, release: me, watching, watchers: k.watchers.clone(), parent: k.parent, kids: k.kids.clone() }) }
+    if from > me { return .None }
+    let state = turned_or_none(from, me, state) ?? { return .None }
+    let begun = turned_or_none(from, me, begun) ?? { return .None }
+    let watching = all_turned(from, me, watching) ?? { return .None }
+    .Some(Kept { version: k.version, what, state, begun, release: me, watching, watchers: k.watchers.clone(), parent: k.parent, kids: k.kids.clone() })
+}
+
+/// [[as_mine]], and nothing worse than `.None` when a step of `history/change.blood` crashes.
+priv fn safely_mine(k: Kept) -> Option<Kept> needs { Past } {
+    let out: Option<Kept> = .None
+    if k.release == Past.release() { return .Some(k.clone()) }
+    let _ = std.tasks.catch_trap({ => out = as_mine(k.clone()) })
+    move out
+}
+
+/// Whether what a kind of actor became can be taken back.
+priv fn returns(state: Vec<u8>) -> bool needs { Past } { let (kind, _) = parted(state.view_of()) ?? { return true }; for (k, back) in Past.steps() { if k == kind { return back } }; true }
+
+/// Whether what `n` was made of could be had back, as far as that is promised: tried before anything depends on it.
+priv fn goes_back(k: Kept, n: Kept) -> bool needs { Past } {
+    if k.release >= n.release || n.state.len() == 0u64 || !returns(n.state) { return true }
+    let ok = false
+    let _ = std.tasks.catch_trap({ => ok = turned_or_none(n.release, k.release, n.state) is .Some(_) && turned_or_none(n.release, k.release, n.begun) is .Some(_) })
+    ok
+}
+
+/// Whether it is of a kind that the release before does not have. There it is left out.
+priv fn is_fresh(k: Kept) -> bool needs { Past } { let of = if k.state.len() > 0u64 { k.state } else { k.begun }; let (kind, _) = parted(of.view_of()) ?? { return false }; Past.fresh().contains(kind) }
+priv fn left_out(k: Kept) -> bool needs { Past } { let me = Past.release(); k.release > me && k.before is .Some(b) && b.release == me && b.gone }
+
+/// Actors of this node as others are to get them: with the older form too, while release `old` runs somewhere.
+priv fn for_all(move all: Vec<(u64, Kept)>, old: u64, mut stuck: u64) -> Vec<(u64, Kept)> needs { Past } {
+    let me = Past.release()
+    if me == 0u64 { return all }
+    let out: Vec<(u64, Kept)> = Vec.with_capacity<(u64, Kept)>(all.len())
+    for (key, k) in move all {
+        let n = move k
+        n.release = me
+        if old < me && is_fresh(n) { n.before = .Some(Before { release: old, gone: true, state: [], begun: [] }) }
+        else if old < me && returns(if n.safe.len() > 0u64 { n.safe } else { n.state }) {
+            let was: Option<Before> = .None
+            let _ = std.tasks.catch_trap({ => if turned_or_none(me, old, if n.safe.len() > 0u64 { n.safe } else { n.state }) is .Some(state) { if turned_or_none(me, old, n.begun) is .Some(begun) { if all_turned(me, old, n.watching) is .Some(watching) { was = .Some(Before { release: old, state, begun, watching }) } } } })
+            if was is .None { stuck += 1u64 }
+            n.before = move was
+        }
+        out.push((key, move n))
+    }
+    out
+}
+
+/// `m` as it goes to another node, in both forms while release `old` runs somewhere and has words for it.
+priv fn letter_of<M: bind.Pack>(m: M, old: u64) -> Vec<u8> needs { Past } {
+    let me = Past.release()
+    // Most fit in this, and need one block.
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    bytes.push(LETTER)
+    bind.Pack.pack(me, mut bytes.items)
+    let head = bytes.len()
+    bind.Pack.pack(m, mut bytes.items)
+    if old >= me { return bytes }
+    let .Some(before) = Past.turned(me, old, bytes.view_of()[head..bytes.len()]) else { return bytes }
+    let both: Vec<u8> = [LETTERS]
+    bind.Pack.pack(old, mut both.items)
+    bind.Pack.pack(me, mut both.items)
+    bind.Pack.pack(before, mut both.items)
+    both.append_copy(bytes.view_of()[head..bytes.len()].to_vec())
+    both
+}
+priv fn letter_read<M: bind.Pack>(body: [u8]) -> Option<M> needs { Past } {
+    if body.len < 2u64 { return .None }
+    let me = Past.release()
+    let b = body[1u64..body.len]
+    try {
+        let r = bind.reader(b)?
+        let from: u64 = bind.Pack.unpack(b, mut r)?
+        if body[0] == LETTER && from == me { return .Some(bind.Pack.unpack(b, mut r)?) }
+        let first = from
+        let old: Vec<u8> = []
+        if body[0] == LETTERS { from = bind.Pack.unpack(b, mut r)?; old = bind.Pack.unpack(b, mut r)? }
+        if from == me { return .Some(bind.Pack.unpack(b, mut r)?) }
+        let rest = b[r.at..b.len]
+        let mine: Vec<u8> = if from < me { Past.turned(from, me, rest) ?? { return .None } } else if body[0] == LETTERS && first == me { move old } else if body[0] == LETTERS && first < me { Past.turned(first, me, old.view_of()) ?? { return .None } } else { return .None }
+        let r2 = bind.reader(mine.view_of())?
+        .Some(bind.Pack.unpack(mine.view_of(), mut r2)?)
+    } catch { _ => .None }
+}
+
+/// Has this node give away all it holds, or take its share again.
+pub fn wire_away(w: Wire, away: bool) { w.core.with { mut c => grid_away(mut c, away) } }
+/// Whether the actors of its machine are gone with `node`. Not if another is there, as while a release takes over. That `node` itself is back does not help: it began anew.
+priv fn gone_with(c: Grid, node: u64) -> bool { let at = machine_of_node(node); if at == machine_of_node(c.net.me.node) { return false }; for m in c.net.members { if m.is.health != .Dead && m.is.node != node && machine_of_node(m.is.node) == at { return false } }; true }
+
+/// Whether this node still has work: groups it holds or has yet to pass on, and messages that wait for others.
+pub fn wire_empty(w: Wire) -> bool { w.core.with { mut c => let n = c.later.len(); for s in 0u64..SHARDS { if c.shards[s].hold != .None { n += 1u64 }; n += c.shards[s].queue.len() }; n == 0u64 } }
+/// Messages and actors that this node lost, and how often it put a message off until an older program had gone.
+/// Actors that this program could not read or write for the release before it.
+pub fn wire_stuck(w: Wire) -> u64 { w.core.with { mut c => c.stuck } }
+pub fn wire_lost(w: Wire) -> (u64, u64) { w.core.with { mut c => (c.lost, c.held) } }
+/// Tells the others that this node goes for good. Give it a moment before [[wire_stop]].
+pub fn wire_bye(w: Wire) { w.core.with { mut c => cluster_bye(mut c.net) } }
+/// Ends [[serve]].
+pub fn wire_stop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, w: Wire) {
+    pool_halt(p)
+    std.sync.Channel.close(p.away); std.sync.Channel.close(p.backs); std.sync.Channel.close(p.calls_away)
+    std.sync.Channel.close(w.guests); std.sync.Channel.close(w.bells)
+    w.dialer.with { mut o => if o is .Some(b) { b.wake() } }
+}
+
+pub fn wire_new(spec: NodeSpec) -> Wire {
+    let core = cluster_new(spec.node, spec.epoch, spec.addr, spec.schema, spec.epoch + spec.node)
+    core.window = spec.window
+    if spec.seed_node != 0u64 { greet(mut core, spec.seed_node) }
+    let lanes = Vec.new_linear<std.sync.Channel<Vec<u8>>>()
+    let pens = Vec.new_linear<std.sync.Mutex<Pen>>()
+    for _ in 0u64..LANES { lanes.push_linear(std.sync.Channel.new(0u64)); pens.push_linear(std.sync.Mutex.new(Pen {})) }
+    let chairs = Vec.new_linear<std.sync.Mutex<Chair>>()
+    let free: std.sync.Channel<u64> = std.sync.Channel.new(0u64)
+    for k in 0u64..CHAIRS { chairs.push_linear(std.sync.Mutex.new(Chair { buf: std.bytes.Bytes.new() })); let _ = free.try_send(k) }
+    let guests: std.sync.Channel<u64> = std.sync.Channel.new(0u64)
+    let _ = guests.try_send(0u64)
+    Wire {
+        core: std.sync.Mutex.new(grid_new(move core)), at: atomics(LANES), lanes: move lanes, pens: move pens
+        bells: std.sync.Channel.new(0u64), dialer: std.sync.Mutex.new(Option<std.sys.Waker>.None), chairs: move chairs, free: move free
+        watch: std.sync.Atomic.new(0u64), guests: move guests, spare: std.sync.Atomic.new(0u64), oldest: std.sync.Atomic.new(0u64), seed: (spec.seed_node, spec.seed_addr)
+    }
+}
+
+/// An IPv4 address and port in one word.
+pub fn sock(a: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits((a >> 16u64).to_u32()), (a & 0xFFFFu64).to_u16()) }
+
+pub fn local_addr(port: u64) -> u64 { (std.sys.Ipv4Addr.bits(std.sys.Ipv4Addr.LOCALHOST).to_u64() << 16u64) | port }
+
+priv fn addr_of(w: Wire, c: Cluster, node: u64) -> u64 {
+    if index_of(c, node) is .Some(i) { c.members[i].is.port } else if node == w.seed.0 { w.seed.1 } else { 0u64 }
+}
+
+/// Carries out what the core asked for, under its lock so that no two threads swap frames around. Frames for
+/// connections are only put in their lanes: the answer says which, for [[write_out]].
+priv fn flush<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, mut c: Grid, udp: std.os.Fd, p: Pool<M>) -> Marks needs { Room, Watch, Past, std.sys.Net } { let none = NOBODY; flush_here(w, mut c, udp, p, mut none, false) }
+
+/// [[flush]] that may leave one actor it wakes to its caller.
+priv fn flush_here<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, mut c: Grid, udp: std.os.Fd, p: Pool<M>, mut hold: u64, may_hold: bool) -> Marks needs { Room, Watch, Past, std.sys.Net } {
+    let lanes = Marks {}
+    let out = sail(mut c.net, Room.now() / 1_000_000u64)
+    let n = out.len()
+    // Of the confirmations to one node only the last says anything.
+    let last: Vec<(u64, u64)> = []
+    for i in 0u64..n {
+        if out[i].1.body is .Got { .. } {
+            let node = out[i].0
+            let had = false
+            for k in 0u64..last.len() { if last[k].0 == node { last[k] = (node, i); had = true } }
+            if !had { last.push((node, i)) }
+        }
+    }
+    let i = 0u64
+    for (node, f) in move out {
+        let me = i
+        i += 1u64
+        let addr = addr_of(w, c.net, node)
+        if addr == 0u64 { continue }
+        if f.body is .Data { .. } {
+            let bytes: Vec<u8> = Vec.with_capacity<u8>(if f.body is .Data { some, .. } { some.len() + 256u64 } else { 256u64 })
+            bytes.push_u32_le(0u32)
+            bind.Pack.pack(f, mut bytes.items)
+            bytes.put_u32_le(0u64, (bytes.len() - 4u64).to_u32())
+            if node < LANES { put(w.at[node], addr); let _ = w.lanes[node].try_send(move bytes); lanes.bits[node / 64u64] |= 1u64 << (node % 64u64) }
+            continue
+        }
+        if f.body is .Got { .. } {
+            let old = false
+            for l in last { if l.0 == node && l.1 != me { old = true } }
+            if old { continue }
+        }
+        let _ = std.sys.Net.send_to(udp, sock(addr), frame_bytes(f).view_of()) ?? 0u64
+    }
+    let events = std.mem.take(mut c.others)
+    for e in move events {
+        match move e {
+            .Deliver { to, bytes, .. } if to == DESK_AT => {
+                let got: Option<Given> = try { let r = bind.reader(bytes.view_of())?; .Some(bind.Pack.unpack(bytes.view_of(), mut r)?) } catch { _ => .None }
+                if move got is .Some(g) { let Given { to: q, answer } = move g; answer_here(p, q.ticket, move answer, mut hold, may_hold) }
+            }
+            .Up { node, .. } => Watch.note(.Up { node })
+            .Down { node, .. } => {
+                Watch.note(.Down { node })
+                if gone_with(c, node) { pool_gone(p, machine_of_node(node)) }
+            }
+            _ => ()
+        }
+    }
+    // Whoever asked somebody there hears that it is down.
+    let nobody = std.mem.take(mut c.nobody)
+    for body in nobody { if body.len() > 0u64 && body[0] == CALL { if call_read(body.view_of()) is .Some(.Watch { key, by, .. }) { call(p, .Gone { key: by, who: key }) } } else if body.len() > 0u64 { let m: Option<M> = letter_read(body.view_of()); if move m is .Some(msg) { bump(p.dead, 1u64); drop_message(p, move msg) } } }
+    let tasks = std.mem.take(mut c.tasks)
+    for t in move tasks {
+        match move t {
+            .Open { shard, actors } => {
+                let mine: Vec<(u64, Kept)> = Vec.with_capacity<(u64, Kept)>(actors.len())
+                let without = 0u64
+                // Before they come in, so that what they were is kept.
+                if oldest_release(c.net) < Past.release() { pool_trial(p, true) }
+                for (key, k) in actors { if left_out(k) { without += 1u64 } else if safely_mine(k) is .Some(n) { if goes_back(k, n) { mine.push((key, n)) } } }
+                if mine.len() + without == actors.len() { shard_open(p, shard, mine) } else { c.stuck += actors.len() - without - mine.len(); refused(mut c, shard, move actors) }
+            }
+            // What came for a group that stayed shut waits with it.
+            .Deliver { shard, key, body } if c.shards[shard].stuck => c.shards[shard].queue.push(Waiting { key, body, hops: 0u64 })
+            .Close { shard } => shard_close(p, shard)
+            // The first byte tells a letter from a call.
+            .Deliver { body, .. } if body.len() > 0u64 && body[0] == CALL => {
+                if call_read(body.view_of()) is .Some(c) { call(p, c) }
+            }
+            .Deliver { key, body, .. } => {
+                let m: Option<M> = letter_read(body.view_of())
+                if move m is .Some(msg) { tell_here(p, key, move msg, mut hold, may_hold) } else { bump(p.dead, 1u64) }
+            }
+        }
+    }
+    for s in 0u64..SHARDS { if c.shards[s].hold == .Closing { if move shard_empty(p, s) is .Some(all) { let old = oldest_release(c.net); drained(mut c, s, for_all(move all, old, mut c.stuck)) } } }
+    lanes
+}
+
+/// Writes what waits in `lanes`, as far as that takes no waiting.
+priv fn write_out(w: Wire, lanes: Marks) needs { std.sys.Net } {
+    for i in 0u64..8u64 {
+        let bits = lanes.bits[i]
+        while bits != 0u64 {
+            let s = i * 64u64 + bits.trailing_zeros()
+            bits &= bits - 1u64
+            write_lane(w, s)
+        }
+    }
+}
+priv fn write_lane(w: Wire, s: u64) needs { std.sys.Net } {
+    while w.lanes[s].len() > 0u64 {
+        let how: Option<Way> = w.pens[s].try_with { mut pen => if pen.handed { .Handed } else { let way = quick(w, s, mut pen); if way is .Waits { pen.handed = true }; way } }
+        match how {
+            .Some(.Done) => ()
+            .Some(.Waits) => { let _ = w.bells.try_send(s); ring(w); break }
+            .Some(.Handed) | .None => break
+        }
+    }
+}
+/// Everything is written, somebody has to wait for the connection, or somebody does already.
+priv enum Way { Done, Waits, Handed }
+
+priv fn ring(w: Wire) {
+    let b = w.dialer.with { mut o => match o { .Some(x) => Option.Some(x.share()), .None => Option.None } }
+    if move b is .Some(x) { x.wake(); x.release() }
+}
+
+/// Writes one lot from lane `s`, and first what is left of the last, as far as it goes.
+priv fn quick(w: Wire, s: u64, mut pen: Pen) -> Way needs { std.sys.Net } {
+    if pen.fd is .None || pen.broken { return .Waits }
+    gather(w, s, mut pen.rest)
+    let all = pen.rest.len()
+    if all == 0u64 { return .Done }
+    let n = if pen.fd is .Some(fd) { std.sys.Net.send_now(fd, pen.rest.view_of()) ?? std.u64.MAX } else { 0u64 }
+    if n == std.u64.MAX { pen.broken = true; return .Waits }
+    pen.used = 1u64
+    if n == all { pen.rest.clear(); return .Done }
+    if n > 0u64 { let tail: Vec<u8> = pen.rest.view_of()[n..all].to_vec(); pen.rest = move tail }
+    .Waits
+}
+
+priv fn gather(w: Wire, s: u64, mut into: Vec<u8>) {
+    while into.len() < GATHER { if w.lanes[s].try_recv() is .Ok(more) { into.append_move(move more) } else { return } }
+}
+
+/// Sees to what worker `me` has for other nodes, without waiting for any of them.
+priv fn carry_out<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>, me: u64) needs { Room, Watch, Past, std.sys.Net } {
+    // While a link is behind, those who may wait see to it.
+    if jam(w) > FULL { hand_out(p, me); return }
+    let batch = take_out(p, me)
+    send_off(w, udp, p, batch, take_backs(p, me))
+}
+
+/// Hands letters and answers for other nodes to the core, and writes what it makes of them. An answer goes to the
+/// node that asked, wherever its actor may be by now. If that node has died nobody waits for it.
+priv fn send_off<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>, batch: Vec<Mail<M>>, backs: Vec<Given>) needs { Room, Watch, Past, std.sys.Net } {
+    let old = read(w.oldest)
+    let ready: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(batch.len())
+    for m in batch {
+        ready.push((m.key, letter_of(m.msg, old)))
+    }
+    let answers: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(backs.len())
+    for g in backs {
+        let bytes: Vec<u8> = []
+        bind.Pack.pack(g, mut bytes.items)
+        answers.push((g.to.node, move bytes))
+    }
+    let lanes = w.core.with { mut c =>
+        let now = Room.now() / 1_000_000u64
+        for (key, body) in move ready { cast(mut c, now, key, move body) }
+        for (node, body) in move answers { let _ = cluster_send(mut c.net, now, node, 0u64, DESK_AT, move body) }
+        flush(w, mut c, udp, p)
+    }
+    write_out(w, lanes)
+}
+
+priv fn tick_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.tasks.Tasks } {
+    let seen = 0u64
+    loop {
+        if read(p.halted) != 0u64 { return }
+        let lanes = w.core.with { mut c =>
+            grid_tick(mut c, Room.now() / 1_000_000u64)
+            let there = machines_of(c)
+            std.sync.Shared.with(p.births) { b => machines_note(b, there) }
+            let old = oldest_release(c.net)
+            set(w.oldest, old)
+            pool_trial(p, old < Past.release())
+            flush(w, mut c, udp, p)
+        }
+        write_out(w, lanes)
+        relieve(w, p, mut seen)
+        try { std.tasks.sleep(std.time.millis(10))? } catch { std.tasks.Cancelled { .. } => break }
+    }
+}
+
+priv const UDP: std.sys.Token = std.sys.Token { raw: 0xFFFF_0001u64 }
+priv const TCP: std.sys.Token = std.sys.Token { raw: 0xFFFF_0002u64 }
+/// Datagrams, or callers, that are seen to before anything else is.
+priv const ROUND: u64 = 64u64
+
+/// Watches everything that comes in, as guest `g`: datagrams, those who connect, and what they send. While a worker
+/// sleeps, it runs the actors its messages are for itself. If one keeps it long, another guest goes on watching ([[relieve]]).
+priv fn guest_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, g: u64, queue: std.sync.Mutex<std.sys.Poller>, udp: std.os.Fd, tcp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(512u64)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        bump(w.spare, 1u64)
+        let _ = try { w.guests.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        lower(w.spare, 1u64)
+        set(w.watch, g + 1u64)
+        while read(w.watch) == g + 1u64 {
+            if read(p.halted) != 0u64 { return }
+            queue.with { mut q => look_out(mut q, mut events, ns_of(p.limits.spin)) }
+            let n = events.len()
+            for i in 0u64..n {
+                let e = events[i]
+                // What was left undone is there for the next one, too.
+                if read(w.watch) != g + 1u64 { break }
+                if e.token == UDP { datagrams(w, udp, p, mut buf) }
+                else if e.token == TCP { callers(w, queue, tcp) }
+                else { listen_to(w, g, e.token.raw, i + 1u64 == n, queue, udp, p) }
+            }
+        }
+    }
+}
+
+/// Waits for something to happen, awake for the first `spin` nanoseconds.
+priv fn look_out(mut q: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, spin: u64) needs { Room, std.sys.Poll } {
+    if spin > 0u64 {
+        let end = Room.now() + spin
+        while Room.now() < end { if (std.sys.Poll.wait(mut q, mut events, .Some(0u64)) ?? 0u64) > 0u64 { return } }
+    }
+    let _ = std.sys.Poll.wait(mut q, mut events, .None) ?? 0u64
+}
+
+priv fn datagrams<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>, mut buf: std.bytes.Bytes) needs { Room, Watch, Past, std.sys.Net } {
+    for _ in 0u64..ROUND {
+        buf.clear()
+        let got = try { let _ = std.sys.Net.recv_from(udp, mut buf, 65_536u64)?; true } catch { std.sys.IoError { .. } => false }
+        if !got { return }
+        if frame_read(buf.view_of()) is .Some(f) {
+            let lanes = w.core.with { mut c => grid_frame(mut c, Room.now() / 1_000_000u64, f); flush(w, mut c, udp, p) }
+            write_out(w, lanes)
+        }
+    }
+}
+
+priv fn callers(w: Wire, queue: std.sync.Mutex<std.sys.Poller>, tcp: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0u64..ROUND {
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(tcp)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fd) = move got else { return }
+        let k = w.free.try_recv() catch { _ => NOBODY }
+        if k == NOBODY { std.sys.Net.close_quiet(move fd); continue }
+        let watched = queue.with { mut q => try { std.sys.Poll.register_fd(mut q, fd.borrow(), std.sys.Token { raw: k }, std.sys.Interest.of(.Readable))?; true } catch { _ => false } }
+        let new = Chair { fd: .Some(move fd), buf: std.bytes.Bytes.new() }
+        if watched { w.chairs[k].with { mut h => std.mem.swap(mut h, mut new) } } else { let _ = w.free.try_send(k) }
+        see_out(move new)
+    }
+}
+priv fn see_out(move c: Chair) needs { std.sys.Net } { let Chair { fd, .. } = move c; if move fd is .Some(f) { std.sys.Net.close_quiet(move f) } }
+
+/// Reads what has come from chair `k`, and sees to it. Closing a connection takes it out of the queue as well.
+priv fn listen_to<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, g: u64, k: u64, last: bool, queue: std.sync.Mutex<std.sys.Poller>, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll } {
+    let frames: Vec<Frame> = []
+    let sane = w.chairs[k].with { mut h => read_some(mut h, mut frames) }
+    if !sane {
+        let gone = Chair { buf: std.bytes.Bytes.new() }
+        w.chairs[k].with { mut h => std.mem.swap(mut h, mut gone) }
+        if gone.fd is .Some(fd) { queue.with { mut q => let _ = try std.sys.Poll.deregister_fd(mut q, fd.borrow()) } }
+        see_out(move gone)
+        let _ = w.free.try_send(k)
+    }
+    if frames.len() > 0u64 { serve_some(w, g, last, udp, p, move frames) }
+}
+
+/// Takes the whole frames out of what a connection has. `false` at its end.
+priv fn read_some(mut c: Chair, mut frames: Vec<Frame>) -> bool needs { std.sys.Net } {
+    let n: Option<u64> = if c.fd is .Some(fd) { try { std.sys.Net.recv_now(fd, mut c.buf, 1_048_576u64)? } catch { std.sys.IoError { .. } => .Some(0u64) } } else { .None }
+    if n is .Some(0) { return false }
+    let at = 0u64
+    let sane = true
+    while c.buf.len() - at >= 4u64 {
+        let len = std.bytes.load_u32_le(c.buf.view_of(), at).to_u64()
+        if c.buf.len() - at - 4u64 < len { break }
+        if frame_read(c.buf.view_of()[at + 4u64..at + 4u64 + len]) is .Some(f) { frames.push(move f) } else { sane = false }
+        at += 4u64 + len
+    }
+    c.buf.consume(at)
+    sane
+}
+
+/// Passes on what has come, and runs whom it is for if a worker would have to be woken for it.
+priv fn serve_some<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, g: u64, last: bool, udp: std.os.Fd, p: Pool<M>, move frames: Vec<Frame>) needs { Room, Watch, Past, std.sys.Net } {
+    // While others wait to be read it only passes on, and so does the last guest there is.
+    let place = last && read(w.spare) > 0u64 && take_place(p, g)
+    let hold = NOBODY
+    let lanes = w.core.with { mut c =>
+        let now = Room.now() / 1_000_000u64
+        for f in move frames { grid_frame(mut c, now, move f) }
+        flush_here(w, mut c, udp, p, mut hold, place)
+    }
+    write_out(w, lanes)
+    if hold != NOBODY {
+        run_here(p, g, hold)
+        if peek(p.left[guest_id(p, g) * STEP]) > 0u64 { carry_out(w, udp, p, guest_id(p, g)) }
+    }
+    if place { give_place(p, g) }
+}
+
+/// Finds a guest in the same turn as at the last tick, and has another go on watching for it.
+priv fn relieve<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, p: Pool<M>, mut seen: u64) {
+    let who = read(w.watch)
+    if who == 0u64 { return }
+    let beat = guest_beat(p, who - 1u64)
+    if beat % 2u64 == 1u64 && seen == beat * GUESTS + who && turned(w.watch, who, 0u64) { let _ = w.guests.try_send(0u64) }
+    seen = beat * GUESTS + who
+}
+
+/// What [[dial_loop]] knows of a lane: a connection being made, and when to give that up or to try again.
+priv linear struct Dial { fd: Option<std.os.Fd> = .None, until: u64 = 0u64, watched: bool = false, failed: bool = false }
+
+priv const DIAL_NS: u64 = 3_000_000_000u64
+priv const REDIAL_NS: u64 = 50_000_000u64
+
+/// Does for all lanes what takes waiting: dials, writes what found no room, and hangs up where it has been quiet.
+priv fn dial_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, mut q: std.sys.Poller, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll } {
+    let dials = Vec.new_linear<Dial>()
+    for _ in 0u64..LANES { dials.push_linear(Dial {}) }
+    let events: Vec<std.sys.PollEvent> = []
+    let late: Vec<u64> = []
+    let sweep = Room.now() + IDLE_NS
+    while !w.bells.is_closed() {
+        let now = Room.now()
+        let next = sweep
+        for s in late { next = std.num.min(next, dials[s].until) }
+        let _ = std.sys.Poll.wait(mut q, mut events, .Some(if next > now { next - now } else { 0u64 })) ?? 0u64
+        for e in events { if e.token.raw < LANES { see_to(w, e.token.raw, true, mut dials[e.token.raw], mut late, mut q, udp, p) } }
+        while w.bells.try_recv() is .Ok(s) { see_to(w, s, false, mut dials[s], mut late, mut q, udp, p) }
+        let now = Room.now()
+        let due = std.mem.take(mut late)
+        for s in due { if dials[s].until <= now { see_to(w, s, false, mut dials[s], mut late, mut q, udp, p) } else { late.push(s) } }
+        if now >= sweep {
+            sweep = now + IDLE_NS
+            for s in 0u64..LANES { w.pens[s].with { mut pen => if pen.used == 0u64 && pen.rest.len() == 0u64 && !pen.handed { hang_up(w, s, mut pen, mut q, mut dials[s].watched) }; pen.used = 0u64 } }
+        }
+    }
+    Vec.drain_with<Dial>(move dials, |move d: Dial| { let Dial { fd, .. } = move d; if move fd is .Some(f) { std.sys.Net.close_quiet(move f) } })
+}
+
+/// `ready`: its connection can be written to, or has been made, or not. Otherwise it was called for, or its time has come.
+priv fn see_to<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, s: u64, ready: bool, mut d: Dial, mut late: Vec<u64>, mut q: std.sys.Poller, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll } {
+    let now = Room.now()
+    if d.fd is .Some(_) {
+        if !ready && now < d.until { if !late.contains(s) { late.push(s) }; return }
+        let .Some(fd) = std.mem.replace<Option<std.os.Fd>>(mut d.fd, .None) else { return }
+        let made = ready && (try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false })
+        late.retain { x => x != s }
+        if !made { drop_dial(move fd, mut q, mut d); failed(w, s, now, mut d); return }
+        connected(w, s, move fd)
+    } else if now < d.until { if !late.contains(s) { late.push(s) }; return }
+    if w.pens[s].with({ mut pen => if pen.broken { hang_up(w, s, mut pen, mut q, mut d.watched); true } else { false } }) { failed(w, s, now, mut d); return }
+    if w.pens[s].with({ mut pen => pen.fd is .None }) {
+        let start: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(sock(peek(w.at[s])))?) } catch { std.sys.IoError { .. } => .None }
+        match move start {
+            .None => { failed(w, s, now, mut d); return }
+            .Some(.Connected { fd }) => connected(w, s, move fd)
+            .Some(.InProgress { fd }) => {
+                d.watched = try { std.sys.Poll.register_fd(mut q, fd.borrow(), std.sys.Token { raw: s }, std.sys.Interest.of(.Writable))?; true } catch { _ => false }
+                if move std.mem.replace<Option<std.os.Fd>>(mut d.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+                d.until = now + DIAL_NS
+                late.push(s)
+                return
+            }
+        }
+    }
+    if d.failed {
+        d.failed = false
+        let lanes = w.core.with { mut c => reconnected(mut c.net, now / 1_000_000u64, s); flush(w, mut c, udp, p) }
+        write_out(w, lanes)
+    }
+    // As far as it goes. It is `handed` for as long as there is something left, so nobody else writes meanwhile.
+    loop {
+        let more = w.pens[s].with { mut pen =>
+            let way = quick(w, s, mut pen)
+            if way is .Done && w.lanes[s].len() == 0u64 { pen.handed = false; if d.watched { unwatch(pen, mut q); d.watched = false }; return false }
+            if way is .Done { return true }
+            if !pen.broken && !d.watched { d.watched = if pen.fd is .Some(fd) { try { std.sys.Poll.register_fd(mut q, fd.borrow(), std.sys.Token { raw: s }, std.sys.Interest.of(.Writable))?; true } catch { _ => false } } else { false } }
+            false
+        }
+        if more { continue }
+        if w.pens[s].with({ mut pen => pen.broken }) { d.until = now; if !late.contains(s) { late.push(s) } }
+        else { write_lane(w, s) }
+        return
+    }
+}
+priv fn unwatch(pen: Pen, mut q: std.sys.Poller) needs { std.sys.Poll } { if pen.fd is .Some(fd) { let _ = try std.sys.Poll.deregister_fd(mut q, fd.borrow()) } }
+priv fn drop_dial(move fd: std.os.Fd, mut q: std.sys.Poller, mut d: Dial) needs { std.sys.Net, std.sys.Poll } {
+    if d.watched { let _ = try std.sys.Poll.deregister_fd(mut q, fd.borrow()); d.watched = false }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What waits here will be sent again: the link still holds it. Not before a while has passed, though.
+priv fn failed(w: Wire, s: u64, now: u64, mut d: Dial) {
+    d.failed = true
+    d.until = now + REDIAL_NS
+    w.pens[s].with { mut pen => while w.lanes[s].try_recv() is .Ok(_) {}; pen.rest.clear(); pen.handed = false }
+}
+
+priv fn connected(w: Wire, s: u64, move fd: std.os.Fd) needs { Watch, std.sys.Net } {
+    let new: Option<std.os.Fd> = .Some(move fd)
+    w.pens[s].with { mut pen => std.mem.swap(mut pen.fd, mut new); pen.broken = false; pen.handed = true }
+    if move new is .Some(old) { std.sys.Net.close_quiet(move old) }
+    Watch.note(.Connected { node: s })
+}
+
+priv fn hang_up(w: Wire, s: u64, mut pen: Pen, mut q: std.sys.Poller, mut watched: bool) needs { Watch, std.sys.Net, std.sys.Poll } {
+    if watched { unwatch(pen, mut q); watched = false }
+    let old = std.mem.replace(mut pen.fd, Option<std.os.Fd>.None)
+    pen.rest.clear()
+    pen.broken = false
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd); Watch.note(.Ended { node: s }) }
+}
+
+/// Hands what the pool has for other nodes to the core: letters.
+priv fn away_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let batch: Vec<Mail<M>> = Vec.new()
+        batch.push(try { p.away.recv()? } catch { std.sync.ChannelClosed { .. } => return })
+        while batch.len() < 256u64 { if p.away.try_recv() is .Ok(m) { batch.push(move m) } else { break } }
+        // Not faster than the links empty.
+        while jam(w) > FULL { try { std.tasks.sleep(std.time.nanos(200_000))? } catch { std.tasks.Cancelled { .. } => return } }
+        send_off(w, udp, p, batch, [])
+    }
+}
+
+/// The same for answers that no worker could see to.
+priv fn back_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let batch: Vec<Given> = Vec.new()
+        batch.push(try { p.backs.recv()? } catch { std.sync.ChannelClosed { .. } => return })
+        while batch.len() < 256u64 { if p.backs.try_recv() is .Ok(m) { batch.push(move m) } else { break } }
+        while jam(w) > FULL { try { std.tasks.sleep(std.time.nanos(200_000))? } catch { std.tasks.Cancelled { .. } => return } }
+        send_off(w, udp, p, [], batch)
+    }
+}
+
+/// Where answers are addressed to, among what nodes send each other (see `GRID_AT`).
+priv const DESK_AT: u64 = 0xFFFF_FFFEu64
+
+priv const CALL: u8 = 1u8
+priv fn call_read(body: [u8]) -> Option<Call> { try { let b = body[1u64..body.len]; let at = bind.reader(b)?; .Some(bind.Pack.unpack(b, mut at)?) } catch { _ => .None } }
+
+/// Sends calls to the nodes they are for.
+priv fn call_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Watch, Past, std.sys.Net } {
+    loop {
+        let c = try { p.calls_away.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let to = called(c)
+        let bytes: Vec<u8> = [CALL]
+        bind.Pack.pack(c, mut bytes.items)
+        let lanes = w.core.with { mut g => cast(mut g, Room.now() / 1_000_000u64, to, bytes.clone()); flush(w, mut g, udp, p) }
+        write_out(w, lanes)
+    }
+}
+
+priv const FULL: u64 = 16_384u64
+/// The most that waits on any one link.
+priv fn jam(w: Wire) -> u64 { w.core.with { mut c => let n = 0u64; for m in c.net.members { n = std.num.max(n, m.link.waiting.len()) }; n } }
+
+/// Shards held by this node.
+pub fn wire_holds(w: Wire) -> u64 { w.core.with { mut c => grid_holds(c) } }
+/// Nodes this one takes to be alive, itself included.
+pub fn wire_alive(w: Wire) -> u64 { w.core.with { mut c => alive_in(c) } }
+priv fn alive_in(c: Grid) -> u64 { let n = 1u64; for m in c.net.members { if m.is.health != .Dead { n += 1u64 } }; n }
+
+/// Runs `p` as a node of the cluster on two open sockets. It does not return.
+pub fn serve<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, w: Wire, udp: std.os.Fd, tcp: std.os.Fd) needs { Room, Watch, Past, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (node, epoch) = w.core.with { mut c => (c.net.me.node, c.net.me.epoch) }
+    std.sys.Net.set_nonblocking(udp, true)?
+    std.sys.Net.set_nonblocking(tcp, true)?
+    let come = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut come, udp.borrow(), UDP, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut come, tcp.borrow(), TCP, std.sys.Interest.of(.Readable))?
+    let go = std.sys.Poll.open()?
+    let bell: Option<std.sys.Waker> = .Some(go.waker(std.sys.WAKE_TOKEN)?)
+    w.dialer.with { mut o => std.mem.swap(mut o, mut bell) }
+    if move bell is .Some(old) { old.release() }
+    let queue = std.sync.Mutex.new(move come)
+    w.core.with { mut c => c.net.me.release = Past.release() }
+    set(w.oldest, Past.release())
+    pool_join(p, node, epoch)
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        ts.push(fork { pool_run_with(p) { me => carry_out(w, udp, p, me) } })
+        ts.push(fork { tick_loop(w, udp, p) })
+        ts.push(fork { away_loop(w, udp, p) })
+        ts.push(fork { back_loop(w, udp, p) })
+        ts.push(fork { call_loop(w, udp, p) })
+        for g in 0u64..GUESTS { ts.push(fork { guest_loop(w, g, queue, udp, tcp, p) }) }
+        dial_loop(w, mut go, udp, p)
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    let _ = try std.sys.Poll.close(mut go)
+    let end = std.sync.Mutex.into_inner(move queue)
+    let _ = try std.sys.Poll.close(mut end)
+}
+
+pub fn wire_drop(move w: Wire) needs { std.sys.Net } {
+    let Wire { core, chairs, lanes, pens, bells, guests, dialer, free, .. } = move w
+    let _ = std.sync.Mutex.into_inner(move core)
+    Vec.drain_with(move lanes) { move l => std.sync.Channel.release<Vec<u8>>(move l) }
+    Vec.drain_with(move pens) { move n =>
+        let Pen { fd, .. } = std.sync.Mutex.into_inner(move n)
+        if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+    }
+    std.sync.Channel.release<u64>(move bells)
+    std.sync.Channel.release<u64>(move guests)
+    std.sync.Channel.release<u64>(move free)
+    if std.sync.Mutex.into_inner(move dialer) is .Some(b) { b.release() }
+    Vec.drain_with(move chairs) { move h => see_out(std.sync.Mutex.into_inner(move h)) }
+}

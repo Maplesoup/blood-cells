@@ -1,0 +1,80 @@
+/// How the check scripts here talk to the programs that they try: by way of files in the folder that both are started in. It is no library: how a program of your own hears
+/// from outside is its own business, and from there `cells.pool_send` and `cells.pool_ask` go on.
+///
+///     // In the program, beside whatever it does:
+///     poke.serve(".shop", { => cells.pool_over(p) }, { words => if words[0] == "sold" { poke.Said { text: "$n\n" } } else { poke.Said { ok: false, text: "what?\n" } } })
+///     // In the command:
+///     let said = poke.ask(".shop", ["sold"], 10)
+namespace poke
+
+pub struct Said { ok: bool = true, text: str }
+
+/// Answers whoever asks, four at a time, until `over`.
+pub fn serve(folder: str, over: || -> bool from {}, answer: |Vec<str>| -> Said from {}) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let todo: std.sync.Channel<str> = std.sync.Channel.new(0)
+    scope {
+        let w = fork { watch(folder, over, todo) }
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for _ in 0u64..4u64 { ts.push(fork { loop { let name = todo.recv() catch { _ => break }; answered(folder, name, answer) } }) }
+        std.tasks.Task.join_ok(move w)
+        todo.close()
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release<str>(move todo)
+}
+fn watch(folder: str, over: || -> bool from {}, todo: std.sync.Channel<str>) needs { std.sys.Fs, std.sys.Clock } {
+    while !over() {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if !e.name.starts_with("ask-") { continue }
+            let name = e.name[4u64..e.name.len()].clone()
+            if (try std.sys.Fs.rename("$folder/${e.name}", "$folder/got-$name")) is .Ok(_) { let _ = todo.try_send(name) }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+fn answered(folder: str, name: str, answer: |Vec<str>| -> Said from {}) needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("$folder/got-$name") ?? { return }
+    let _ = try std.sys.Fs.remove("$folder/got-$name")
+    let words: Vec<str> = try { let r = bind.reader(b.view_of())?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => return }
+    let said = answer(words)
+    let to = "$folder/said-$name"
+    let _ = try { std.sys.Fs.write("$to.part", std.bytes.of_str("${if said.ok { "+" } else { "-" }}${said.text}"))?; std.sys.Fs.rename("$to.part", to)? }
+}
+
+/// Asks the program that runs in this folder, and waits so many seconds for what it says.
+pub fn ask(folder: str, words: Vec<str>, seconds: u64) -> Said needs { std.sys.Fs, std.sys.Clock } {
+    let n = std.sys.Clock.wall().ns
+    let b: Vec<u8> = []
+    bind.Pack.pack(words, mut b.items)
+    let sent = try { std.sys.Fs.write("$folder/$n", b)?; std.sys.Fs.rename("$folder/$n", "$folder/ask-$n")? }
+    if sent is .Err(_) { return Said { ok: false, text: "nothing runs here\n" } }
+    for _ in 0u64..seconds * 200 {
+        let got: Option<str> = try std.sys.Fs.read_text("$folder/said-$n")
+        if got is .Some(t) { let _ = try std.sys.Fs.remove("$folder/said-$n"); return Said { ok: t.starts_with("+"), text: t[1u64..t.len()].clone() } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let _ = try std.sys.Fs.remove("$folder/ask-$n")
+    Said { ok: false, text: "no answer\n" }
+}
+
+test "what is asked is answered, whatever is in it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let d = std.test.TempDir.with_prefix("poke")?
+        defer std.test.TempDir.close_quiet(move d)
+        let folder = std.test.TempDir.join(d, "x")?
+        let over = std.sync.Atomic.new(0u64)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let t = fork { serve(folder, { => over.load(std.sync.Ordering.SeqCst) != 0u64 }, { w => Said { ok: w.len() == 2, text: if w.len() == 2 { w[1].clone() } else { "" } } }) }
+                while !(std.sys.Fs.exists(folder) ?? false) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let a = ask(folder, ["a", "two\nlines \\n and \\"], 10)
+                let b = ask(folder, ["a"], 10)
+                over.store(1u64, std.sync.Ordering.SeqCst)
+                std.tasks.Task.join_ok(move t)
+                assert a.ok && a.text == "two\nlines \\n and \\" && !b.ok
+            }
+        }
+
+    }
+}

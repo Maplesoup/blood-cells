@@ -1,0 +1,94 @@
+namespace cells
+
+/// Money that moves by question and answer.
+@derive(bind.Pack) pub struct Till9 { cash: u64 = 0u64, got: std.Map<u64, u64> = std.Map.new(), next: u64 = 0u64 }
+
+@derive(Actor)
+pub service Tills {
+    fn start(_me: Id<Till9>) -> Till9 { Till9 {} }
+    fn put(mut s: Till9, n: u64) { s.cash += n }
+    fn cash(s: Till9) -> u64 { s.cash }
+    fn pay(mut s: Till9, to: Id<Till9>, n: u64, mut ctx: Context<Till9>) {
+        if s.cash < n { return }
+        s.cash -= n
+        s.next += 1u64
+        let number = ctx.me.number * 1000u64 + s.next
+        ctx.ask(to, Tills.msg_take(number, n), std.time.seconds(1), Tills.then_paid(to, number, n))
+    }
+    fn take(mut s: Till9, number: u64, n: u64) -> bool { if !s.got.contains(number) { s.cash += n; s.got.insert(number, n) }; true }
+    /// What came too late may have arrived all the same, so it is asked again until there is an answer.
+    fn paid(_s: Till9, reply: Reply<bool>, to: Id<Till9>, number: u64, n: u64, mut ctx: Context<Till9>) {
+        if reply is .Got(_) { return }
+        ctx.ask(to, Tills.msg_take(number, n), std.time.seconds(1), Tills.then_paid(to, number, n))
+    }
+    fn note(mut s: Till9, x: u64) { s.next = s.next * 10u64 + x }
+    fn noted(s: Till9) -> u64 { s.next }
+    fn notes(_s: Till9, to: Id<Till9>, mut ctx: Context<Till9>) { for x in 1u64..6u64 { ctx.send(to, Tills.msg_note(x)) } }
+    fn hear(_s: Till9, of: Id<Till9>, mut ctx: Context<Till9>) { ctx.ask(of, Tills.msg_cash(), std.time.seconds(1), Tills.then_ground()) }
+    fn tick(mut s: Till9, mut ctx: Context<Till9>) { s.next += 1u64; ctx.after(std.time.seconds(1), Tills.msg_tick()) }
+    fn work(_s: Till9, mut ctx: Context<Till9>) { ctx.run(Mill9.job_grind(20u64), std.time.seconds(1), Tills.then_ground()) }
+    fn ground(mut s: Till9, reply: Reply<u64>) { s.next = match reply { .Got(n) => n, .TooLate => 1u64, .Down => 2u64 } }
+}
+
+@derive(Jobs) pub shareable service Mill9 { fn grind(n: u64) -> u64 }
+layer Mill9.Plain: Mill9 { fn grind(n: u64) -> u64 { n + 1u64 } }
+
+fn tills() -> World<Tills.Msg> { let w: World<Tills.Msg> = world(); for i in 1u64..4u64 { let _ = w.start_as(i, Tills.msg_start()) }; w }
+fn pay_about(trouble: Trouble) -> World<Tills.Msg> needs { std.test.Asserts, std.Gen } {
+    let w = tills()
+    for i in 1u64..4u64 { w.send(Tills.at(1, i), Tills.msg_put(100u64)) }
+    for _ in 0u64..Gen.below(6u64) { w.send(Tills.at(1, 1u64 + Gen.below(3u64)), Tills.msg_pay(Tills.at(1, 1u64 + Gen.below(3u64)), 10u64 + Gen.below(50u64))) }
+    w.run(trouble)
+    w
+}
+fn all_cash(mut w: World<Tills.Msg>) -> u64 { let n = 0u64; for i in 1u64..4u64 { n += w.look(Tills.at(1, i), Tills.msg_cash()) }; n }
+
+@trials(1000)
+prop "world: the money adds up in any order, late, overtaken or lost" {
+    let w = pay_about(Trouble { crash: 0u64, slow: 5u64, overtake: 5u64, lose: 5u64 })
+    w.check(all_cash(mut w) == 300u64, "the money is all there")
+}
+@trials(1000)
+prop "world: the steady do not crash, and without a crash nothing is lost" {
+    let w = pay_about(Trouble { crash: 5u64, steady: [any(Tills.at(1, 1u64)), any(Tills.at(1, 2u64))] })
+    if w.crashes() == 0u64 { w.check(all_cash(mut w) == 300u64, "the money is all there") }
+    w.check(!w.story().contains("Tills 1 <- outside: put(100)  CRASHED"), "the steady do not crash")
+}
+prop "world: who crashes loses its state, and whoever asked it hears so" {
+    let w = tills()
+    w.send(Tills.at(1, 1u64), Tills.msg_put(100u64))
+    w.send(Tills.at(1, 2u64), Tills.msg_put(100u64))
+    w.run(no_trouble())
+    w.send(Tills.at(1, 1u64), Tills.msg_hear(Tills.at(1, 2u64)))
+    w.run(Trouble { crash: 1u64, slow: 0u64, steady: [any(Tills.at(1, 1u64))] })
+    assert w.crashes() == 1u64 && w.look(Tills.at(1, 1u64), Tills.msg_noted()) == 2u64
+    assert w.look(Tills.at(1, 1u64), Tills.msg_cash()) == 100u64 && w.look(Tills.at(1, 2u64), Tills.msg_cash()) == 0u64
+}
+prop "world: one sender's messages stay in order" {
+    let w = tills()
+    w.send(Tills.at(1, 1u64), Tills.msg_notes(Tills.at(1, 2u64)))
+    w.run(no_trouble())
+    assert w.look(Tills.at(1, 2u64), Tills.msg_noted()) == 12345u64
+}
+prop "world: a job is done, or is too late, or crashes" {
+    provide { Mill9.Plain } {
+        let w = tills()
+        w.send(Tills.at(1, 1u64), Tills.msg_work())
+        w.run_with(Trouble { steady: [any(Tills.at(1, 1u64))] }, { job => .Some(Mill9.perform(job)) })
+        let n = w.look(Tills.at(1, 1u64), Tills.msg_noted())
+        let story = w.story()
+        assert n == (if story.contains("Got(21)") { 21u64 } else if story.contains("TooLate") { 1u64 } else { 2u64 })
+    }
+}
+prop "world: a job that nobody does is noticed" {
+    let w = tills()
+    w.send(Tills.at(1, 1u64), Tills.msg_work())
+    w.run_with(no_trouble(), { _job => .None })
+    assert w.idle_job
+}
+prop "world: who never rests is looked at for a while" {
+    let w = tills()
+    w.send(Tills.at(1, 1u64), Tills.msg_tick())
+    w.run(Trouble { crash: 0u64, until: .Some(std.time.seconds(10)) })
+    assert w.look(Tills.at(1, 1u64), Tills.msg_noted()) == 11u64
+}

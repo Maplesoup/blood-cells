@@ -1,0 +1,250 @@
+/// Answers that come later, and questions to many.
+namespace cells
+
+@derive(Jobs) pub shareable service Rates { fn rate(of: str) -> u64 }
+layer Rates.Fixed: Rates { fn rate(of: str) -> u64 { of.len() } }
+
+@derive(bind.Pack) pub struct Depot { stock: u64 = 0 }
+@derive(Actor)
+pub service Depots {
+    fn start(me: Id<Depot>) -> Depot { Depot { stock: me.number * 10 } }
+    fn price(s: Depot) -> u64 { s.stock }
+    /// Only those with an even number answer.
+    fn picky(s: Depot, slow: Id<Depot>, mut ctx: Context<Depot>) -> Later<u64> {
+        if ctx.me.number % 2 == 0 { return now(s.stock) }
+        ctx.ask(slow, Depots.msg_never(), std.time.seconds(3600), Depots.then_none())
+    }
+    fn never(_s: Depot, mut ctx: Context<Depot>) -> Later<u64> { ctx.run(Rates.job_rate("never"), std.time.nanos(0), Depots.then_none()) }
+    fn none(_s: Depot, reply: Reply<u64>) -> u64 { match reply { .Got(n) => n, .TooLate => 1, .Down => 2 } }
+}
+
+@derive(bind.Pack, std.Show, std.Eq) pub struct Offer { what: str, price: u64 }
+@derive(bind.Pack) pub struct Trader { known: u64 = 0, log: Vec<str> = [] }
+@derive(Actor)
+pub service Traders {
+    fn start(_me: Id<Trader>) -> Trader { Trader {} }
+    // One answer of each kind, by way of an actor, a job, and both in turn.
+    fn word(s: Trader, mut ctx: Context<Trader>) -> Later<u64> {
+        if s.known > 0 { return now(s.known) }
+        ctx.ask(Depots.at(1, 3), Depots.msg_price(), S, Traders.then_word_in())
+    }
+    fn word_in(mut s: Trader, reply: Reply<u64>) -> u64 { if reply is .Got(n) { s.known = n; n } else { 0 } }
+    fn text(_s: Trader, mut ctx: Context<Trader>) -> Later<str> { ctx.run(Rates.job_rate("pound"), S, Traders.then_text_in("a rate of")) }
+    fn text_in(_s: Trader, reply: Reply<u64>, before: str) -> str { if reply is .Got(n) { "$before $n" } else { "no rate" } }
+    fn offer(_s: Trader, move what: str, mut ctx: Context<Trader>) -> Later<Offer> { ctx.ask(Depots.at(1, 2), Depots.msg_price(), S, Traders.then_offer_priced(what)) }
+    fn offer_priced(_s: Trader, reply: Reply<u64>, move what: str, mut ctx: Context<Trader>) -> Later<Offer> {
+        match reply { .Got(n) => ctx.run(Rates.job_rate("four"), S, Traders.then_offer_rated(what, n)), .TooLate | .Down => now(Offer { what, price: 0 }) }
+    }
+    fn offer_rated(_s: Trader, reply: Reply<u64>, move what: str, price: u64) -> Offer { Offer { what, price: if reply is .Got(n) { price * n } else { price } } }
+    // Many at once, and what comes of them in words.
+    fn all(_s: Trader, of: Vec<u64>, mut ctx: Context<Trader>) -> Later<str> { ctx.ask_all([to(Depots.at(1, n), Depots.msg_price()) for n in of], S, Traders.then_told()) }
+    fn some(_s: Trader, enough: u64, of: Vec<u64>, mut ctx: Context<Trader>) -> Later<str> { ctx.ask_some(enough, [to(Depots.at(1, n), Depots.msg_price()) for n in of], S, Traders.then_told()) }
+    fn mixed(_s: Trader, mut ctx: Context<Trader>) -> Later<str> { ctx.ask_all([to(Depots.at(1, 5), Depots.msg_price()), job(Rates.job_rate("abc")), to(Depots.at(1, 6), Depots.msg_price())], S, Traders.then_told()) }
+    fn told(_s: Trader, replies: Vec<Reply<u64>>) -> str { words(replies) }
+    fn first(_s: Trader, of: Vec<u64>, mut ctx: Context<Trader>) -> Later<str> { ctx.ask_first([to(Depots.at(1, n), Depots.msg_price()) for n in of], S, Traders.then_first_in()) }
+    fn first_in(_s: Trader, move reply: Reply<u64>) -> str { words([reply]) }
+    // The same with nobody waiting for the answer.
+    fn note(_s: Trader, of: Vec<u64>, mut ctx: Context<Trader>) { ctx.ask_all([to(Depots.at(1, n), Depots.msg_price()) for n in of], S, Traders.then_noted("all")); ctx.ask_first([to(Depots.at(1, n), Depots.msg_price()) for n in of], S, Traders.then_first_noted()) }
+    fn noted(mut s: Trader, replies: Vec<Reply<u64>>, how: str) { s.log.push("$how ${words(replies)}") }
+    fn first_noted(mut s: Trader, move reply: Reply<u64>) { s.log.push("first ${words([reply])}") }
+    fn log(s: Trader) -> Vec<str> { s.log.clone() }
+}
+const S: std.time.Duration = std.time.seconds(10)
+fn words(rs: Vec<Reply<u64>>) -> str { let t = ""; for r in rs { if t != "" { t.push(" ") }; t.push(match r { .Got(n) => "$n", .TooLate => "late", .Down => "down" }) }; t }
+
+@derive(Kinds) pub enum Trade { Depots(Depots.Msg), Traders(Traders.Msg) }
+
+@derive(bind.Pack) pub struct Buyer { answers: u64 = 0, good: u64 = 0, downs: u64 = 0 }
+@derive(Actor)
+pub service Buyers {
+    fn start(_me: Id<Buyer>) -> Buyer { Buyer {} }
+    fn ask(_s: Buyer, n: u64, mut ctx: Context<Buyer>) {
+        ctx.ask(Traders.at(1, n), Traders.msg_offer("tea"), std.time.seconds(60), Buyers.then_offered())
+        ctx.ask(Traders.at(1, n), Traders.msg_all([1, 2, 3]), std.time.seconds(60), Buyers.then_heard())
+        ctx.ask(Traders.at(1, n), Traders.msg_first([4, 5]), std.time.seconds(60), Buyers.then_heard())
+    }
+    fn offered(mut s: Buyer, reply: Reply<Offer>) { s.answers += 1; match reply { .Got(o) => if o.what == "tea" && (o.price == 0 || o.price == 20 || o.price == 80) { s.good += 1 }, .TooLate => (), .Down => s.downs += 1 } }
+    fn heard(mut s: Buyer, reply: Reply<str>) {
+        s.answers += 1
+        match reply {
+            .Got(t) => {
+                let ws = t.split(" ")
+                // Whatever has come is in its own place.
+                if ws.len() == 3 { let ok = true; for i in 0u64..3u64 { if ws[i] != "late" && ws[i] != "down" && ws[i] != "${(i + 1) * 10}" { ok = false } }; if ok { s.good += 1 } }
+                if ws.len() == 1 && (t == "40" || t == "50" || t == "late" || t == "down") { s.good += 1 }
+            }
+            .TooLate => ()
+            .Down => s.downs += 1
+        }
+    }
+    fn sums(s: Buyer) -> (u64, u64, u64) { (s.answers, s.good, s.downs) }
+}
+@derive(Kinds) pub enum Market { Depots(Depots.Msg), Traders(Traders.Msg), Buyers(Buyers.Msg) }
+
+test "answers come later, in order and of every kind" {
+    provide { std.sys.Clock.Live, Rates.Fixed, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let got = local_with(Limits {}, { j => Rates.perform(j) }) { p: Pool<Trade> =>
+            // As on a node, whose tickets start with the time.
+            pool_join(p, 0u64, 1_798_000_000_000u64)
+            trade_opens(p)
+            let t = Traders.at(1, 1u64)
+            let one = pool_ask(p, t, Traders.msg_word(), S5)
+            let again = pool_ask(p, t, Traders.msg_word(), S5)
+            let text = pool_ask(p, t, Traders.msg_text(), S5)
+            let offer = pool_ask(p, t, Traders.msg_offer("tea"), S5)
+            let says: Vec<Reply<str>> = [
+                pool_ask(p, t, Traders.msg_all([7, 8, 9]), S5), pool_ask(p, t, Traders.msg_all([]), S5), pool_ask(p, t, Traders.msg_mixed(), S5)
+                pool_ask(p, t, Traders.msg_some(0u64, [7, 8]), S5), pool_ask(p, t, Traders.msg_first([4]), S5), pool_ask(p, t, Traders.msg_first([]), S5)
+                pool_ask(p, t, Traders.msg_some(3u64, [7, 8]), S5)
+            ]
+            let two = pool_ask(p, t, Traders.msg_some(2u64, [1, 2, 3, 4, 5]), S5)
+            pool_send(p, t, Traders.msg_note([1, 2]))
+            settle(p)
+            let log = pool_ask(p, t, Traders.msg_log(), S5)
+            // The answer is there a moment before its question counts as ended.
+            settle(p)
+            (one, again, text, offer, says, two, log, pool_pending(p))
+        }
+        assert got.0 is .Got(30) && got.1 is .Got(30)
+        assert got.2 is .Got(t) && t == "a rate of 5"
+        assert got.3 is .Got(o) && o == Offer { what: "tea", price: 80 }
+        let want = ["70 80 90", "", "50 3 60", "late late", "40", "down", "late late"]
+        for i in 0u64..want.len() { assert got.4[i] is .Got(t) && t == want[i] }
+        // Two of the five, each in its place.
+        assert got.5 is .Got(t) && t.split(" ").len() == 5u64 && t.split("late").len() == 4u64
+        assert got.6 is .Got(l) && l.len() == 2u64 && l.contains("all 10 20") && (l.contains("first 10") || l.contains("first 20"))
+        assert got.7 == 0u64
+    }
+}
+
+test "the first of many is not held up by the rest" {
+    provide { std.sys.Clock.Live, Rates.Fixed, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (first, rest) = local_with(Limits {}, { j => Rates.perform(j) }) { p: Pool<Trade> =>
+            trade_opens(p)
+            // Whoever is asked on is late at once, and says so with 1 or, once the other has, with that.
+            (pool_ask(p, Depots.at(1, 2u64), Depots.msg_picky(Depots.at(1, 1u64)), S5), pool_ask(p, Depots.at(1, 3u64), Depots.msg_picky(Depots.at(1, 1u64)), S5))
+        }
+        assert first is .Got(20)
+        assert rest is .Got(n) && (n == 1u64 || n == 5u64)
+    }
+}
+
+@trials(300)
+prop "whatever goes wrong, every question ends once and nothing is mixed up" {
+    provide { Rates.Fixed } {
+        let w: World<Market> = world()
+        market_opens(mut w)
+        let n = 1u64 + Gen.below(4u64)
+        for i in 0u64..n { w.send(Buyers.at(1, i), Buyers.msg_ask(Gen.below(2u64))) }
+        let steady: Vec<AnyId> = [any(Buyers.at(1, 0u64)), any(Buyers.at(1, 1u64)), any(Buyers.at(1, 2u64)), any(Buyers.at(1, 3u64))]
+        w.run_with(Trouble { crash: 6u64, slow: 6u64, steady }, { j => .Some(Rates.perform(j)) })
+        for i in 0u64..n {
+            let (answers, good, downs) = w.look(Buyers.at(1, i), Buyers.msg_sums())
+            w.check(answers == 3u64, "that buyer $i hears three answers and not $answers")
+            w.check(good + downs == 3u64 || w.story().contains(" -- ") || w.story().contains("ms --"), "that what buyer $i hears is right")
+        }
+        w.check(w.groups.len() == 0u64, "that no group is left behind")
+    }
+}
+
+prop "without trouble all of it is there, and a look waits for it" {
+    provide { Rates.Fixed } {
+        let w: World<Market> = world()
+        market_opens(mut w)
+        w.send(Buyers.at(1, 0u64), Buyers.msg_ask(1u64))
+        w.run_with(no_trouble(), { j => .Some(Rates.perform(j)) })
+        assert w.look(Buyers.at(1, 0u64), Buyers.msg_sums()) == (3u64, 3u64, 0u64)
+        assert w.look(Traders.at(1, 1u64), Traders.msg_word()) == 30u64
+        assert w.look(Traders.at(1, 1u64), Traders.msg_all([2u64, 4u64])) == "20 40"
+    }
+}
+
+@derive(bind.Pack) pub struct Sleeper { woke: u64 = 0 }
+@derive(Actor)
+pub service Sleepers {
+    fn start(_me: Id<Sleeper>) -> Sleeper { Sleeper {} }
+    fn sleep(_s: Sleeper, ms: i64, mut ctx: Context<Sleeper>) { ctx.after(std.time.millis(ms), Sleepers.msg_wake()) }
+    fn wake(mut s: Sleeper) { s.woke += 1 }
+    fn woke(s: Sleeper) -> u64 { s.woke }
+}
+
+test "a pool ends although a timer has an hour to go" {
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let woke = local(Limits {}) { p: Pool<Sleepers.Msg> =>
+            let _ = pool_start_as(p, 1u64, Sleepers.msg_start())
+            for ms in [3_600_000i64, 20, 1_200] { pool_send(p, Sleepers.at(1, 1u64), Sleepers.msg_sleep(ms)) }
+            settle(p)
+            let soon = pool_ask(p, Sleepers.at(1, 1u64), Sleepers.msg_woke(), S5)
+            std.sys.Clock.sleep(std.time.millis(1_500))
+            settle(p)
+            (soon, pool_ask(p, Sleepers.at(1, 1u64), Sleepers.msg_woke(), S5))
+        }
+        // The short one is waited for, and the longer ones still ring in their time.
+        assert woke.0 is .Got(1) && woke.1 is .Got(2)
+    }
+}
+
+prop "an answer that is lost is too late, and no question stays open" {
+    provide { Rates.Fixed } {
+        let w: World<Market> = world()
+        market_opens(mut w)
+        for i in 0u64..3u64 { w.send(Buyers.at(1, i), Buyers.msg_ask(i)) }
+        w.run_with(Trouble { crash: 0u64, slow: 0u64, lose: 3u64 }, { j => .Some(Rates.perform(j)) })
+        for i in 0u64..3u64 { w.check(w.look(Buyers.at(1, i), Buyers.msg_sums()).0 == 3u64, "that buyer $i hears three answers") }
+    }
+}
+
+/// Everybody that the tests above speak of.
+priv fn trade_opens(p: Pool<Trade>) { for i in 1u64..10u64 { let _ = pool_start_as(p, i, Depots.msg_start()) }; let _ = pool_start_as(p, 1u64, Traders.msg_start()) }
+priv fn market_opens(mut w: World<Market>) { for i in 0u64..6u64 { let _ = w.start_as(i, Depots.msg_start()); let _ = w.start_as(i, Traders.msg_start()); let _ = w.start_as(i, Buyers.msg_start()) } }
+
+/// Whoever asks waits until somebody else comes.
+@derive(bind.Pack) pub struct Queue5 { line: Vec<Owed<u64>> = [], named: Vec<Owed<str>> = [], told: u64 = 0 }
+@derive(Actor)
+pub service Queues {
+    fn start(_me: Id<Queue5>) -> Queue5 { Queue5 {} }
+    fn turn(mut s: Queue5, mut ctx: Context<Queue5>) -> Later<u64> { let owed: Owed<u64> = ctx.owe(); s.line.push(owed); owing(owed) }
+    fn next(mut s: Queue5, mut ctx: Context<Queue5>) -> bool { if s.line.len() == 0 { return false }; s.told += 1; ctx.pay(s.line[0], s.told); s.line = s.line.slice(1, s.line.len()); true }
+    fn wait(_s: Queue5, on: Id<Queue5>, mut ctx: Context<Queue5>) -> Later<u64> { ctx.ask(on, Queues.msg_turn(), std.time.seconds(5), Queues.then_waited()) }
+    fn waited(_s: Queue5, reply: Reply<u64>) -> u64 { match reply { .Got(n) => n + 100, .TooLate => 1, .Down => 2 } }
+    fn ring(_s: Queue5, on: Id<Queue5>, mut ctx: Context<Queue5>) { ctx.ask(on, Queues.msg_turn(), std.time.seconds(5), Queues.then_rung()) }
+    fn rung(mut s: Queue5, reply: Reply<u64>) { s.told = if reply is .Got(n) { n + 100 } else { 1 } }
+    fn heard(s: Queue5) -> u64 { s.told }
+    fn name(mut s: Queue5, mut ctx: Context<Queue5>) -> Later<str> { let owed: Owed<str> = ctx.owe(); s.named.push(owed); owing(owed) }
+    fn named(mut s: Queue5, move t: str, mut ctx: Context<Queue5>) { for o in s.named { ctx.pay(o, t.clone()) }; s.named = [] }
+    fn ask_name(_s: Queue5, on: Id<Queue5>, mut ctx: Context<Queue5>) { ctx.ask(on, Queues.msg_name(), std.time.seconds(5), Queues.then_told_name()) }
+    fn told_name(mut s: Queue5, reply: Reply<str>) { if reply is .Got(t) { s.told = t.len() } }
+    fn there(_s: Queue5, ctx: Context<Queue5>) -> Vec<u64> { ctx.machines() }
+}
+
+test "an answer that is owed is given by another function, to whoever asked first" {
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = local(Limits {}) { p: Pool<Queues.Msg> =>
+            let q = pool_start(p, Queues.msg_start())
+            let other = pool_start(p, Queues.msg_start())
+            scope {
+                let a = fork { pool_ask(p, other, Queues.msg_wait(q), S5) }
+                let n = 0u64
+                while !(pool_ask(p, q, Queues.msg_next(), S5) is .Got(true)) { n += 1u64; std.sys.Clock.sleep(std.time.millis(1)) }
+                std.tasks.Task.join_ok(move a) is .Got(101)
+            } && pool_ask(p, q, Queues.msg_there(), S5) is .Got(ms) && ms.len() == 1 && ms[0] == 1 && pool_ask(p, q, Queues.msg_turn(), std.time.millis(20)) is .TooLate
+        }
+        assert ok
+    }
+}
+prop "an answer that is owed, in a world" {
+    let w: World<Queues.Msg> = world()
+    // Not so long that the question is too late.
+    let soon = Trouble { crash: 0u64, slow: 0u64, until: .Some(std.time.millis(10)) }
+    let (q, other) = (w.start(Queues.msg_start()), w.start(Queues.msg_start()))
+    w.send(other, Queues.msg_ring(q))
+    w.run(soon)
+    assert w.look(q, Queues.msg_next())
+    w.run(soon)
+    assert w.look(other, Queues.msg_heard()) == 101u64
+    w.send(other, Queues.msg_ask_name(q))
+    w.run(soon)
+    w.send(q, Queues.msg_named("somebody"))
+    w.run(soon)
+    assert w.look(other, Queues.msg_heard()) == 8u64
+}

@@ -1,0 +1,113 @@
+/// A mailbox that many threads fill and one owner at a time empties (`Mailbox<T, S>`). A sender takes one step to claim a
+/// place, until more than four messages wait: the rest go to an overflow that the owner takes whole. One word, `tail`,
+/// holds the next place and every state bit, so going idle, stopping and spilling cannot race a send.
+///
+/// The owner is whoever a `Wake`, `claim` or `seize` made so, until `idle` says true. All that is shared lies in `SwapCell`s, so somebody
+/// else who acts as the owner can lose or disorder messages, or wait for ever for one that is gone, but not harm memory.
+namespace cells
+
+/// Places for messages. Below them in `tail`: no owner runs and nothing waits; every send is refused; messages wait in the
+/// overflow, so later ones must follow them there.
+priv const MAIL_RING: u64 = 4u64
+priv const MAIL_IDLE: u64 = 1u64
+priv const MAIL_STOPPED: u64 = 2u64
+priv const MAIL_SPILL: u64 = 4u64
+priv const MAIL_ONE: u64 = 8u64
+priv const MAIL_SHIFT: u64 = 3u64
+priv const MAIL_KEEP_ROOM: u64 = 256u64
+
+pub struct Mailbox<T, S> {
+    priv tail: std.sync.Atomic<u64>, priv head: std.sync.Atomic<u64>
+    priv c0: std.sync.SwapCell<Option<T>>, priv c1: std.sync.SwapCell<Option<T>>, priv c2: std.sync.SwapCell<Option<T>>, priv c3: std.sync.SwapCell<Option<T>>
+    /// `.None` while somebody has it out, which keeps the others from it.
+    priv spill: std.sync.SwapCell<Option<std.VecDeque<T>>>, priv mine: std.sync.SwapCell<std.VecDeque<T>>
+    priv mine_len: std.sync.Atomic<u64>, priv roomy: std.sync.Atomic<u64>
+    priv own: std.sync.SwapCell<S>
+}
+pub enum Posted<T> { Sent, Wake, Refused { item: T } }
+
+pub fn Mailbox.new<T: std.Portable + std.Storable, S: std.Portable>(move own: S) -> Mailbox<T, S> {
+    Mailbox<T, S> { tail: std.sync.Atomic.new(MAIL_IDLE), head: std.sync.Atomic.new(0u64), c0: std.sync.SwapCell.new(Option<T>.None), c1: std.sync.SwapCell.new(Option<T>.None), c2: std.sync.SwapCell.new(Option<T>.None), c3: std.sync.SwapCell.new(Option<T>.None)
+        spill: std.sync.SwapCell.new(Option<std.VecDeque<T>>.Some(std.VecDeque.new<T>())), mine: std.sync.SwapCell.new(std.VecDeque.new<T>()), mine_len: std.sync.Atomic.new(0u64), roomy: std.sync.Atomic.new(0u64), own: std.sync.SwapCell.new(move own) }
+}
+pub fn Mailbox.release<T: std.Portable + std.Storable, S: std.Portable>(move m: Mailbox<T, S>) {
+    let Mailbox { c0, c1, c2, c3, spill, mine, own, .. } = move m
+    let _ = std.sync.SwapCell.into_inner(move c0); let _ = std.sync.SwapCell.into_inner(move c1); let _ = std.sync.SwapCell.into_inner(move c2); let _ = std.sync.SwapCell.into_inner(move c3)
+    let _ = std.sync.SwapCell.into_inner(move spill); let _ = std.sync.SwapCell.into_inner(move mine); let _ = std.sync.SwapCell.into_inner(move own)
+}
+@inline priv fn mail_trade<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>, at: u64, move x: Option<T>) -> Option<T> { match at & 3u64 { 0u64 => m.c0.swap(move x), 1u64 => m.c1.swap(move x), 2u64 => m.c2.swap(move x), _ => m.c3.swap(move x) } }
+@inline pub fn Mailbox.send<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>, move item: T, cap: u64) -> Posted<T> {
+    loop {
+        let t = m.tail.load(std.sync.Ordering.Acquire)
+        let h = m.head.load(std.sync.Ordering.Acquire)
+        if h > (t >> MAIL_SHIFT) { continue }
+        let used = (t >> MAIL_SHIFT) - h
+        if (t & (MAIL_STOPPED | MAIL_SPILL)) != 0u64 || used >= MAIL_RING || (cap != 0u64 && used >= cap) { return mail_send_slow(m, move item, cap) }
+        let (_, won) = m.tail.compare_exchange(t, (t & (MAIL_IDLE ^ 0xFFFF_FFFF_FFFF_FFFFu64)) + MAIL_ONE, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+        if won { let _ = mail_trade(m, t >> MAIL_SHIFT, .Some(move item)); return if (t & MAIL_IDLE) != 0u64 { .Wake } else { .Sent } }
+    }
+}
+/// Takes the overflow out. Whoever does puts it back.
+priv fn mail_spill_out<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> std.VecDeque<T> { loop { if move m.spill.swap(.None) is .Some(q) { break move q }; std.sync.fence(std.sync.Ordering.SeqCst) } }
+priv fn mail_send_slow<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>, move item: T, cap: u64) -> Posted<T> {
+    let q = mail_spill_out(m)
+    // 0: retry the ring, 1: spill, 2: refuse.
+    let code = loop {
+        let t = m.tail.load(std.sync.Ordering.Acquire)
+        let h = m.head.load(std.sync.Ordering.Acquire)
+        if h > (t >> MAIL_SHIFT) { continue }
+        let used = (t >> MAIL_SHIFT) - h
+        if (t & MAIL_STOPPED) != 0u64 { break 2u64 }
+        if cap != 0u64 && used + q.len() + m.mine_len.load(std.sync.Ordering.Relaxed) >= cap { break 2u64 }
+        if (t & MAIL_SPILL) != 0u64 { break 1u64 }
+        if used < MAIL_RING { break 0u64 }
+        let (_, won) = m.tail.compare_exchange(t, t | MAIL_SPILL, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+        if won { break 1u64 }
+    }
+    if code == 1u64 { q.push_back(move item); let _ = m.spill.swap(.Some(move q)); return .Sent }
+    let _ = m.spill.swap(.Some(move q))
+    if code == 2u64 { .Refused { item } } else { Mailbox.send(m, move item, cap) }
+}
+@inline pub fn Mailbox.take<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> Option<T> {
+    if m.mine_len.load(std.sync.Ordering.Relaxed) != 0u64 { return mail_take_mine(m) }
+    let h = m.head.load(std.sync.Ordering.Relaxed)
+    let t = m.tail.load(std.sync.Ordering.Acquire)
+    if (t >> MAIL_SHIFT) == h { if (t & MAIL_SPILL) == 0u64 { return .None }; mail_unspill(m); return mail_take_mine(m) }
+    let got = mail_trade(m, h, .None)
+    // Claimed but not yet written: the sender is between two instructions, or lost its core there.
+    while got is .None { std.sync.fence(std.sync.Ordering.SeqCst); got = mail_trade(m, h, .None) }
+    m.head.store(h + 1u64, std.sync.Ordering.Release)
+    got
+}
+/// The buffer of `mine`, which is empty, goes to the senders to fill.
+priv fn mail_unspill<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) {
+    let empty = m.mine.swap(std.VecDeque.new<T>())
+    let full = mail_spill_out(m)
+    let _ = m.tail.fetch_sub(MAIL_SPILL, std.sync.Ordering.AcqRel)
+    let _ = m.spill.swap(.Some(move empty))
+    let n = full.len()
+    let _ = m.mine.swap(move full)
+    m.mine_len.store(n, std.sync.Ordering.Relaxed)
+    if n > MAIL_KEEP_ROOM { m.roomy.store(1u64, std.sync.Ordering.Relaxed) }
+}
+priv fn mail_take_mine<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> Option<T> { let q = m.mine.swap(std.VecDeque.new<T>()); let got = q.pop_front(); m.mine_len.store(q.len(), std.sync.Ordering.Relaxed); let _ = m.mine.swap(move q); got }
+pub fn Mailbox.put_back<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>, move item: T) { let q = m.mine.swap(std.VecDeque.new<T>()); q.push_front(move item); m.mine_len.store(q.len(), std.sync.Ordering.Relaxed); let _ = m.mine.swap(move q) }
+@inline pub fn Mailbox.idle<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> bool {
+    if m.mine_len.load(std.sync.Ordering.Relaxed) != 0u64 { return false }
+    if m.roomy.load(std.sync.Ordering.Relaxed) != 0u64 { m.roomy.store(0u64, std.sync.Ordering.Relaxed); let _ = m.mine.swap(std.VecDeque.new<T>()); let q = mail_spill_out(m); if q.len() == 0u64 { q = std.VecDeque.new<T>() }; let _ = m.spill.swap(.Some(move q)) }
+    let empty = m.head.load(std.sync.Ordering.Relaxed) << MAIL_SHIFT
+    let (_, won) = m.tail.compare_exchange(empty, empty | MAIL_IDLE, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+    won
+}
+pub fn Mailbox.stop<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> u64 { let _ = m.tail.fetch_or(MAIL_STOPPED, std.sync.Ordering.AcqRel); let n = 0u64; while Mailbox.take(m) is .Some(_) { n += 1u64 }; n }
+@inline pub fn Mailbox.swap_own<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>, move v: S) -> S { m.own.swap(move v) }
+pub fn Mailbox.claim<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> bool {
+    // In one order with [[Mailbox.idle]] and with what the two of them look at besides, as `order` and `rest` of the pool need.
+    let t = m.tail.load(std.sync.Ordering.SeqCst)
+    if (t & MAIL_IDLE) == 0u64 { return false }
+    let (_, won) = m.tail.compare_exchange(t, t ^ MAIL_IDLE, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+    won
+}
+@inline pub fn Mailbox.stopped<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> bool { (m.tail.load(std.sync.Ordering.Acquire) & MAIL_STOPPED) != 0u64 }
+pub fn Mailbox.restart<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) { m.tail.store((m.head.load(std.sync.Ordering.Relaxed) << MAIL_SHIFT) | MAIL_IDLE, std.sync.Ordering.Release) }
+pub fn Mailbox.seize<T: std.Portable + std.Storable, S: std.Portable>(m: Mailbox<T, S>) -> bool { loop { if Mailbox.claim(m) { return true }; if Mailbox.stopped(m) { return false }; std.sync.fence(std.sync.Ordering.SeqCst) } }

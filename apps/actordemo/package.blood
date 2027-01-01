@@ -1,0 +1,7 @@
+Package {
+    name: "actordemo"
+    version: "0.1.0"
+    entry: "actordemo.main"
+    deps: [Dep { name: "cells" }]
+    ffi: Ffi { symbols: ["demo_*", "cells_*"] }
+}

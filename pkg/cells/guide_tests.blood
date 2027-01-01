@@ -1,0 +1,65 @@
+/// The example of the guide on answers that come later, as it stands there.
+namespace cells.guide
+
+@derive(bind.Pack) pub struct Grower { n: u64 }
+@derive(cells.Actor)
+pub service Growers {
+    fn start(me: cells.Id<Grower>) -> Grower { Grower { n: me.number } }
+    fn price(s: Grower) -> u64 { 10 - s.n }
+}
+@derive(bind.Pack) pub struct Stall { price: u64 = 0 }
+
+@derive(cells.Actor)
+pub service Stalls {
+    fn start(_me: cells.Id<Stall>) -> Stall { Stall {} }
+
+    fn price(s: Stall, mut ctx: cells.Context<Stall>) -> cells.Later<u64> {
+        if s.price > 0 { return cells.now(s.price) }
+        ctx.ask(Growers.at(1, 1), Growers.msg_price(), std.time.seconds(2), Stalls.then_priced())
+    }
+    fn priced(mut s: Stall, reply: cells.Reply<u64>) -> u64 {
+        match reply {
+            .Got(n) => { s.price = n; n }
+            .TooLate | .Down => 0
+        }
+    }
+
+    fn cheapest(_s: Stall, mut ctx: cells.Context<Stall>) -> cells.Later<u64> {
+        let all = [cells.to(Growers.at(1, n), Growers.msg_price()) for n in 1..6]
+        ctx.ask_all(all, std.time.seconds(2), Stalls.then_compared())
+    }
+    fn compared(_s: Stall, replies: Vec<cells.Reply<u64>>) -> u64 {
+        let least = 0
+        for r in replies { if r is .Got(n) && (least == 0 || n < least) { least = n } }
+        least
+    }
+}
+
+/// Parts of different types and limits, joined by asking oneself.
+@derive(bind.Pack) pub struct Board { sold: u64 = 3 }
+@derive(cells.Actor)
+pub service Boards {
+    fn start(_me: cells.Id<Board>) -> Board { Board {} }
+    fn text(_s: Board, mut ctx: cells.Context<Board>) -> cells.Later<str> {
+        ctx.ask_all([cells.to(ctx.me, Boards.msg_part(1)), cells.to(ctx.me, Boards.msg_part(2))], std.time.seconds(3), Boards.then_joined())
+    }
+    fn part(s: Board, n: u64, mut ctx: cells.Context<Board>) -> cells.Later<str> {
+        if n == 1 { return cells.now("${s.sold} sold") }
+        ctx.ask(Growers.at(1, 4), Growers.msg_price(), std.time.seconds(1), Boards.then_priced())
+    }
+    fn priced(_s: Board, reply: cells.Reply<u64>) -> str { if reply is .Got(n) { "at $n" } else { "no price" } }
+    fn joined(_s: Board, replies: Vec<cells.Reply<str>>) -> str { let t = ""; for r in replies { if r is .Got(x) { if t != "" { t.push(", ") }; t.push(x) } }; t }
+}
+
+@derive(cells.Kinds) pub enum Fair { Boards(Boards.Msg), Growers(Growers.Msg), Stalls(Stalls.Msg) }
+
+prop "the guide's stall asks before it answers" {
+    let w: cells.World<Fair> = cells.world()
+    for n in 1u64..6 { let _ = w.start_as(n, Growers.msg_start()) }
+    let _ = w.start_as(1, Stalls.msg_start())
+    let _ = w.start_as(1, Boards.msg_start())
+    assert w.look(Stalls.at(1, 1), Stalls.msg_price()) == 9u64
+    assert w.look(Stalls.at(1, 1), Stalls.msg_price()) == 9u64
+    assert w.look(Stalls.at(1, 1), Stalls.msg_cheapest()) == 5u64
+    assert w.look(Boards.at(1, 1), Boards.msg_text()) == "3 sold, at 6"
+}

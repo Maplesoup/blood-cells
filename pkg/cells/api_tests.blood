@@ -1,0 +1,187 @@
+namespace cells
+
+@derive(bind.Pack) pub struct Purse { paid: u64, seen: u64, note: str }
+
+@derive(Actor)
+pub service Bank {
+    fn start(me: Id<Purse>) -> Purse { Purse { paid: me.number, seen: 0u64, note: "" } }
+    fn pay(mut s: Purse, amount: u64) { s.paid += amount }
+    fn balance(s: Purse) -> u64 { s.paid }
+    fn label(mut s: Purse, move note: str) -> str { s.note = move note; "it says ${s.note}" }
+    fn check(mut _s: Purse, other: Id<Purse>, mut ctx: Context<Purse>) {
+        ctx.ask(other, Bank.msg_balance(), std.time.seconds(5), Bank.then_checked(other))
+    }
+    fn checked(mut s: Purse, reply: Reply<u64>, _other: Id<Purse>) {
+        match reply { .Got(n) => s.seen = n, .TooLate => s.seen = 1u64, .Down => s.seen = 2u64 }
+    }
+    fn seen(s: Purse) -> u64 { s.seen }
+}
+
+test "the message of every function survives being packed" {
+    let m: Bank.Msg = .label { asker__: Asker { node: 3u64, ticket: 9u64 }, note: "a note that is too long to be kept inline" }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(m, mut bytes.items)
+    let r = bind.reader(bytes.view_of())?
+    let back: Bank.Msg = bind.Pack.unpack(bytes.view_of(), mut r)?
+    assert back is .label { asker__, note } && note == "a note that is too long to be kept inline" && asker__.ticket == 9u64
+    let left = Protocol.buffer(m)
+    assert left is .Some(b) && b.len() == 41u64
+}
+
+/// What the bank keeps, and how writing went.
+@derive(Jobs)
+pub shareable service Files { fn write(path: str, text: str) -> str; fn slow(ms: u64) -> bool }
+layer Files.Fake: Files needs { std.sys.Clock } {
+    fn write(path: str, text: str) -> str { "$path holds ${text.len} bytes" }
+    fn slow(ms: u64) -> bool { std.sys.Clock.sleep(std.time.millis(ms.to_i64())); true }
+}
+
+@derive(bind.Pack) pub struct Clerk { log: Vec<str>, rang: u64 }
+@derive(Actor)
+pub service Office {
+    fn start(_me: Id<Clerk>) -> Clerk { Clerk { log: [], rang: 0u64 } }
+    fn log(s: Clerk) -> Vec<str> { s.log.clone() }
+    fn file(mut _s: Clerk, move text: str, mut ctx: Context<Clerk>) {
+        ctx.run(Files.job_write("a.txt", text), std.time.seconds(5), Office.then_filed(1u64))
+        ctx.run(Files.job_slow(200u64), std.time.millis(20), Office.then_waited())
+        ctx.after(std.time.millis(1), Office.msg_ring(3u64))
+    }
+    fn filed(mut s: Clerk, reply: Reply<str>, n: u64) { s.log.push(match reply { .Got(t) => "$n: $t", .TooLate => "late", .Down => "down" }) }
+    fn waited(mut s: Clerk, reply: Reply<bool>) { s.log.push(match reply { .Got(_) => "done", .TooLate => "late", .Down => "down" }) }
+    fn ring(mut s: Clerk, n: u64) { s.rang += n }
+    fn rang(s: Clerk) -> u64 { s.rang }
+}
+
+const S5: std.time.Duration = std.time.seconds(5)
+
+test "actors are told, asked and answered" {
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (paid, label, seen) = local(Limits {}) { bank: Pool<Bank.Msg> =>
+            let seven = pool_start_as(bank, 7u64, Bank.msg_start())
+            let _ = pool_start_as(bank, 1u64, Bank.msg_start())
+            pool_send(bank, seven, Bank.msg_pay(5u64))
+            let paid = pool_ask(bank, Bank.at(1, 7u64), Bank.msg_balance(), S5)
+            let label = pool_ask(bank, Bank.at(1, 7u64), Bank.msg_label("seven"), S5)
+            pool_send(bank, Bank.at(1, 1u64), Bank.msg_check(Bank.at(1, 7u64)))
+            settle(bank)
+            (paid, label, pool_ask(bank, Bank.at(1, 1u64), Bank.msg_seen(), S5))
+        }
+        assert paid is .Got(12) && seen is .Got(12)
+        assert label is .Got(t) && t == "it says seven"
+    }
+}
+
+test "jobs are done, given up in time, and timers ring" {
+    provide { std.sys.Clock.Live, Files.Fake, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (log, rang) = local_with(Limits {}, { job => Files.perform(job) }) { office: Pool<Office.Msg> =>
+            let _ = pool_start_as(office, 1u64, Office.msg_start())
+            pool_send(office, Office.at(1, 1u64), Office.msg_file("a text to have"))
+            settle(office)
+            (pool_ask(office, Office.at(1, 1u64), Office.msg_log(), S5), pool_ask(office, Office.at(1, 1u64), Office.msg_rang(), S5))
+        }
+        assert rang is .Got(3)
+        assert log is .Got(l) && l.len() == 2u64 && l[0u64] == "1: a.txt holds 14 bytes" && l[1u64] == "late"
+    }
+}
+
+@derive(bind.Pack) pub struct Item9 { name: str, of: Id<Self9> }
+@derive(bind.Pack) pub struct Self9 { heard: u64, least: Option<Item9>, all: Vec<Item9> }
+
+@derive(Actor)
+pub service Mirror {
+    fn start(_me: Id<Self9>) -> Self9 { Self9 { heard: 0u64, least: .None, all: [] } }
+    fn look(mut _s: Self9, mut ctx: Context<Self9>) { ctx.ask(ctx.me, Mirror.msg_twice(21u64), std.time.seconds(5), Mirror.then_seen()) }
+    fn twice(_s: Self9, n: u64) -> u64 { n * 2u64 }
+    fn seen(mut s: Self9, reply: Reply<u64>) { if reply is .Got(n) { s.heard = n } }
+    fn heard(s: Self9) -> u64 { s.heard }
+    /// Keeps the one with the lowest number.
+    fn put(mut s: Self9, items: Vec<Item9>) {
+        for i in items {
+            s.all.push(i.clone())
+            let less = match s.least { .Some(l) => i.of < l.of, .None => true }
+            if less { s.least = .Some(i.clone()) }
+        }
+    }
+    fn least(s: Self9) -> Option<Item9> { s.least.clone() }
+}
+
+test "an actor asks itself, and ids compare by number" {
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (heard, least) = local(Limits {}) { p: Pool<Mirror.Msg> =>
+            let _ = pool_start_as(p, 1u64, Mirror.msg_start())
+            pool_send(p, Mirror.at(1, 1u64), Mirror.msg_look())
+            pool_send(p, Mirror.at(1, 1u64), Mirror.msg_put([Item9 { name: "ten", of: Mirror.at(1, 10u64) }, Item9 { name: "nine", of: Mirror.at(1, 9u64) }, Item9 { name: "eleven", of: Mirror.at(1, 11u64) }]))
+            settle(p)
+            (pool_ask(p, Mirror.at(1, 1u64), Mirror.msg_heard(), std.time.seconds(5)), pool_ask(p, Mirror.at(1, 1u64), Mirror.msg_least(), std.time.seconds(5)))
+        }
+        assert heard is .Got(42)
+        assert least is .Got(.Some(i)) && i.name == "nine"
+    }
+}
+
+@derive(bind.Pack) pub struct Diary { lines: Vec<str> = [], open: bool = true, mine: u64 = 0u64 }
+
+@derive(Actor)
+pub service Journal {
+    fn start(_me: Id<Diary>) -> Diary { Diary {} }
+    fn write(mut s: Diary, move line: str) -> u64 { s.lines.push(move line); s.lines.len() }
+    fn tell_off(_s: Diary, other: Id<Diary>, mut ctx: Context<Diary>) {
+        // What is asked and what is sent get there in the order they were written here.
+        ctx.send(other, Journal.msg_note("one"))
+        ctx.ask(other, Journal.msg_write("two"), S5, Journal.then_written("a"))
+        ctx.send(other, Journal.msg_note("three"))
+        ctx.ask(other, Journal.msg_write("four"), S5, Journal.then_written("b"))
+        ctx.send(ctx.me, Journal.msg_note("sent"))
+    }
+    fn note(mut s: Diary, move line: str) { s.lines.push(move line) }
+    fn written(mut s: Diary, reply: Reply<u64>, move which: str) { if reply is .Got(n) { s.lines.push("$which$n") } }
+    fn who(mut s: Diary, ctx: Context<Diary>) -> u64 { s.mine = ctx.me.number; s.mine }
+    fn read(s: Diary) -> str { let t = "${s.open}"; for l in s.lines { t.push(" $l") }; t }
+}
+
+test "what one function sends arrives in the order it was written" (seed: u64) {
+    let _ = seed
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (one, two, who) = local(Limits {}) { p: Pool<Journal.Msg> =>
+            for n in [1u64, 2, 9] { let _ = pool_start_as(p, n, Journal.msg_start()) }
+            pool_send(p, Journal.at(1, 1u64), Journal.msg_tell_off(Journal.at(1, 2u64)))
+            settle(p)
+            (pool_ask(p, Journal.at(1, 1u64), Journal.msg_read(), S5), pool_ask(p, Journal.at(1, 2u64), Journal.msg_read(), S5), pool_ask(p, Journal.at(1, 9u64), Journal.msg_who(), S5))
+        }
+        assert who is .Got(9)
+        assert two is .Got(t) && t == "true one two three four"
+        // The answers are two messages, and may change places.
+        assert one is .Got(u) && (u == "true sent a2 b4" || u == "true a2 sent b4" || u == "true a2 b4 sent")
+    }
+}
+
+@derive(Jobs) pub shareable service Files2 { fn erase(path: str) -> bool }
+
+test "a job knows whose it is" {
+    assert Files2.job_erase("a").raw.service != Files.job_write("a", "b").raw.service
+}
+
+@derive(Actor)
+pub service Nest {
+    fn start(_me: Id<Kin8>, first: u64) -> Kin8 { Kin8 { n: first } }
+    fn add(mut s: Kin8, n: u64) -> u64 { s.n += n; s.n }
+    /// Starts one of its own each time.
+    fn hatch(_s: Kin8, first: u64, mut ctx: Context<Kin8>) -> Later<u64> { let kid = ctx.start(Nest.msg_start(first)); ctx.ask(kid, Nest.msg_add(1), S5, Nest.then_hatched(kid)) }
+    fn hatched(_s: Kin8, reply: Reply<u64>, kid: Id<Kin8>) -> u64 { if reply is .Got(n) && kid.machine() == 1 { n } else { 0 } }
+}
+@derive(bind.Pack) pub struct Kin8 { n: u64 }
+
+test "one that was not started is not there, and one that is there is not started again" {
+    provide { std.sys.Clock.Live, Room.Plain, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = local(Limits {}) { p: Pool<Nest.Msg> =>
+            let before = pool_ask(p, Nest.at(1, 5), Nest.msg_add(1), S5) is .Down
+            let other = pool_ask(p, Nest.at(1, 6), Nest.msg_add(1), S5) is .Down
+            let old = pool_start(p, Nest.msg_start(1))
+            let one = pool_ask(p, old, Nest.msg_hatch(10), S5) is .Got(11)
+            let two = pool_ask(p, old, Nest.msg_hatch(70), S5) is .Got(71)
+            let three = pool_start_as(p, 5, Nest.msg_start(90)) == Nest.at(1, 5) && pool_ask(p, Nest.at(1, 5), Nest.msg_add(1), S5) is .Got(91) && pool_start_as(p, 5, Nest.msg_start(7)) == Nest.at(1, 5) && pool_ask(p, Nest.at(1, 5), Nest.msg_add(1), S5) is .Got(92)
+            before && other && one && two && three && pool_ask(p, Nest.at(1, 6), Nest.msg_add(1), S5) is .Down && pool_actors(p) == 4
+        }
+        assert ok
+    }
+}

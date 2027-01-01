@@ -1,0 +1,313 @@
+/// A small program on the `actors` library: accounts that count what they are paid, and messages that hop
+/// between them. Run alone it is a benchmark; run as nodes, each on a machine of its own as far as they know, it has some of its accounts on each.
+namespace actordemo
+
+/// An account: any type that can be packed will do.
+@derive(bind.Pack) pub struct Account { paid: u64, seen: u64, memo: str, kids: Vec<cells.Id<Account>> = [] }
+
+/// Account `n`, when they are spread over machines 1 to `on`.
+fn account(n: u64, on: u64) -> cells.Id<Account> { Bank.at(n % on + 1u64, n) }
+/// Those of `0..n` that belong here.
+fn accounts_open<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, n: u64, on: u64) { for i in 0u64..n { if i % on + 1u64 == cells.machine(p) { let _ = cells.pool_start_as(p, i, Bank.msg_start()) } } }
+
+@derive(cells.Actor)
+pub service Bank {
+    fn start(_me: cells.Id<Account>) -> Account { Account { paid: 0u64, seen: 0u64, memo: "" } }
+    /// The children of an account start afresh together.
+    fn family() -> cells.Family { cells.Family { how: .All, max: 1_000u64 } }
+    fn raise(mut s: Account, mut ctx: cells.Context<Account>) { for _ in 0u64..4u64 { let kid = ctx.start(Bank.msg_start()); ctx.send(kid, Bank.msg_pay(1u64)); s.kids.push(kid) } }
+    fn lose(s: Account, mut ctx: cells.Context<Account>) { ctx.send(s.kids[1], Bank.msg_bust(1000u64)) }
+    fn pay(mut s: Account, amount: u64) { s.seen += 1u64; s.paid += amount }
+    fn balance(s: Account) -> u64 { s.paid }
+    /// What this account and `other` have together, which this one has to ask for first.
+    fn joint(s: Account, other: cells.Id<Account>, mut ctx: cells.Context<Account>) -> cells.Later<u64> {
+        ctx.ask(other, Bank.msg_balance(), std.time.seconds(3), Bank.then_joined(s.paid))
+    }
+    fn joined(_s: Account, reply: cells.Reply<u64>, mine: u64) -> u64 { if reply is .Got(n) { mine + n } else { mine } }
+    fn memo(mut s: Account, move text: str) { s.memo = move text }
+    /// Pays one here, then hops on `left` times: to the next of `among` accounts on `on` machines, or to any by `x`.
+    fn hop(mut s: Account, left: u64, among: u64, on: u64, x: u64, mut ctx: cells.Context<Account>) {
+        s.paid += 1u64
+        if left == 0u64 { return }
+        if x == 0u64 { ctx.send(account((ctx.me.number + 1u64) % among, on), Bank.msg_hop(left - 1u64, among, on, x)); return }
+        let y = x ^ (x << 13u64)
+        y = y ^ (y >> 7u64)
+        y = y ^ (y << 17u64)
+        ctx.send(account((y >> 11u64) % among, on), Bank.msg_hop(left - 1u64, among, on, y))
+    }
+    /// Writes a memo of `size` bytes and then divides by zero.
+    fn bust(mut s: Account, size: u64) {
+        for _ in 0u64..size { s.memo.push("x") }
+        s.paid = 100u64 / (s.memo.len() - size)
+    }
+    /// Keeps the account busy.
+    fn grind(mut s: Account, steps: u64) {
+        let x = 88_172_645_463_325_252u64
+        for _ in 0u64..steps { x = x ^ (x << 13u64); x = x ^ (x >> 7u64); x = x ^ (x << 17u64) }
+        if x == 0u64 { s.paid += 1u64 }
+    }
+    /// Has this account written to a file, or in some `how` a job done that goes wrong.
+    fn save(s: Account, how: u64, wait: std.time.Duration, mut ctx: cells.Context<Account>) {
+        if how == 5u64 { ctx.after(wait, Bank.msg_pay(1u64)); return }
+        let path = if how == 1u64 { "/no/such/folder/${ctx.me.number}" } else { "/tmp/actordemo_files/${ctx.me.number}.txt" }
+        let within = if how == 0u64 || how == 4u64 { wait } else { std.time.millis(300) }
+        ctx.run(Disk.job_write(path, "account ${ctx.me.number} was paid ${s.paid} in ${s.seen} orders\n", how), within, Bank.then_saved())
+    }
+    /// Counted apart, for the demo to show: thousands were refused, millions crashed, thousands of millions came too late.
+    fn saved(mut s: Account, reply: cells.Reply<bool>) {
+        match reply { .Got(ok) => s.paid += if ok { 1u64 } else { 1_000_000u64 }, .Down => s.paid += 1_000_000_000u64, .TooLate => s.paid += 1_000_000_000u64 }
+    }
+}
+
+/// Clerks ask accounts for their balance.
+@derive(bind.Pack) pub struct Round { asked: u64, wrong: u64 }
+
+@derive(cells.Actor)
+pub service Clerk {
+    fn start(_me: cells.Id<Round>) -> Round { Round { asked: 0u64, wrong: 0u64 } }
+    /// Asks one account of `among` after another, `left` times more. Each answer pays that account 1. With `how` 1 the account
+    /// has to ask another first; with 2 four are asked at once, and with 3 the first of these to answer will do.
+    fn poll(mut s: Round, left: u64, among: u64, on: u64, how: u64, mut ctx: cells.Context<Round>) {
+        s.asked += 1u64
+        let n = ctx.me.number + 1u64 + left
+        let who = account(n % among, on)
+        let four = [cells.to(account((n + k * 37u64) % among, on), Bank.msg_balance()) for k in 0u64..4u64]
+        match how {
+            0 => ctx.ask(who, Bank.msg_balance(), std.time.seconds(5), Clerk.then_polled(who, left, among, on, how))
+            1 => ctx.ask(who, Bank.msg_joint(account((n * 7u64 + 3u64) % among, on)), std.time.seconds(5), Clerk.then_polled(who, left, among, on, how))
+            2 => ctx.ask_all(four, std.time.seconds(5), Clerk.then_polled_all(who, left, among, on, how))
+            _ => ctx.ask_first(four, std.time.seconds(5), Clerk.then_polled(who, left, among, on, how))
+        }
+    }
+    fn polled_all(mut s: Round, replies: Vec<cells.Reply<u64>>, who: cells.Id<Account>, left: u64, among: u64, on: u64, how: u64, mut ctx: cells.Context<Round>) {
+        let all = true
+        for r in replies { if !(r is .Got(_)) { all = false } }
+        if all && replies.len() == 4u64 { ctx.send(who, Bank.msg_pay(1u64)) } else { s.wrong += 1u64 }
+        if left > 0u64 { ctx.send(ctx.me, Clerk.msg_poll(left - 1u64, among, on, how)) }
+    }
+    fn polled(mut s: Round, reply: cells.Reply<u64>, who: cells.Id<Account>, left: u64, among: u64, on: u64, how: u64, mut ctx: cells.Context<Round>) {
+        if reply is .Got(_) { ctx.send(who, Bank.msg_pay(1u64)) } else { s.wrong += 1u64 }
+        if left > 0u64 { ctx.send(ctx.me, Clerk.msg_poll(left - 1u64, among, on, how)) }
+    }
+}
+
+@derive(cells.Kinds) pub enum Branch { Bank(Bank.Msg), Clerk(Clerk.Msg) }
+
+/// What accounts have done for them.
+@derive(cells.Jobs)
+pub shareable service Disk { fn write(path: str, text: str, how: u64) -> bool }
+layer Disk.Live: Disk needs { std.sys.Fs, std.sys.Clock } {
+    fn write(path: str, text: str, how: u64) -> bool {
+        if how == 2u64 { return 100u64 / (how - 2u64) == 0u64 }
+        if how == 3u64 { std.sys.Clock.sleep(std.time.millis(600)) }
+        if how == 4u64 { std.sys.Clock.sleep(std.time.millis(20)); return true }
+        try { std.sys.write_text(path, text)?; true } catch { _ => false }
+    }
+}
+
+shareable extern service Host {
+    fn say(what: u64, a: u64, b: u64) = "demo_say"
+    /// Settings from outside: 0 `SPIN` nanoseconds, 1 `TOKENS` hopping at once, 2 `GRIND` steps of
+    /// work, 3 `KEY` of the account to do it.
+    fn knob(which: u64) -> u64 = "demo_knob"
+}
+layer Tell: cells.Watch needs { Host } {
+    fn note(what: cells.Notice) {
+        match what { .Up { node } => Host.say(1u64, node, 0u64), .Down { node } => Host.say(2u64, node, 0u64), .Connected { node } => Host.say(3u64, node, 0u64), .Ended { node } => Host.say(4u64, node, 0u64) }
+    }
+}
+
+/// `n` families of four lose one of theirs each, and all four of each start afresh.
+@export("demo_tree") pub fn demo_tree(n: u64) {
+    provide { Host, cells.RegionSys, cells.Room.Regions, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: cells.Pool<Bank.Msg> = cells.pool_new<Bank.Msg>(n * 5u64 + 1u64, 2u64, cells.Limits {})
+        cells.pool_open_all(p)
+        scope {
+            let r = fork { cells.pool_run(p) }
+            for f in 0u64..n { let sup = cells.pool_start_as(p, f, Bank.msg_start()); cells.pool_send(p, sup, Bank.msg_raise()) }
+            at_peace(p)
+            let start = cells.Room.now()
+            for f in 0u64..n { cells.pool_send(p, Bank.at(1u64, f), Bank.msg_lose()) }
+            at_peace(p)
+            Host.say(19u64, n, cells.Room.now() - start)
+            Host.say(20u64, cells.pool_sum(p, paid_of) ?? 9u64, 0u64)
+            cells.pool_halt(p)
+            std.tasks.Task.join_ok(move r)
+        }
+        cells.pool_drop(move p)
+    }
+}
+
+priv fn at_peace(p: cells.Pool<Bank.Msg>) needs { std.sys.Clock } {
+    let n = 0u64
+    while n < 3u64 { n = if cells.pool_quiet(p) { n + 1u64 } else { 0u64 }; std.sys.Clock.sleep(std.time.nanos(20_000)) }
+}
+
+/// `n` accounts save themselves, each content to wait `wait` milliseconds; then one of each kind of trouble; then hops while every I/O worker is stuck.
+@export("demo_io") pub fn demo_io(n: u64, at_once: u64, wait: u64) {
+    provide { Host, cells.RegionSys, cells.Room.Regions, std.sys.SystemFs, std.sys.Clock.Live, Disk.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: cells.Pool<Bank.Msg> = cells.pool_new<Bank.Msg>(n, 2u64, cells.Limits {})
+        cells.pool_open_all(p)
+        scope {
+            let r = fork { cells.pool_run(p) }
+            let io = fork { cells.job_run(p, at_once) { job => Disk.perform(job) } }
+            accounts_open(p, n, 1u64)
+            settle(p)
+            let start = cells.Room.now()
+            for i in 0u64..n { cells.pool_send(p, Bank.at(1u64, i), Bank.msg_save(0u64, ms(wait))) }
+            settle(p)
+            Host.say(13u64, n, cells.Room.now() - start)
+            Host.say(14u64, cells.pool_sum(p, paid_of) ?? 0u64, 0u64)
+            for how in 1u64..4u64 { cells.pool_send(p, Bank.at(1u64, how), Bank.msg_save(how, ms(wait))) }
+            settle(p)
+            Host.say(14u64, cells.pool_sum(p, paid_of) ?? 0u64, 1u64)
+            for round in 0u64..2u64 {
+                if round == 1u64 { for i in 0u64..at_once { cells.pool_send(p, Bank.at(1u64, i), Bank.msg_save(3u64, ms(wait))) }; std.sys.Clock.sleep(std.time.millis(20)) }
+                let before = (cells.Room.now(), cells.pool_handled(p))
+                for i in 0u64..100u64 { cells.pool_send(p, Bank.at(1u64, i), Bank.msg_hop(19_999u64, n, 1u64, i + 1u64)) }
+                while cells.pool_handled(p) < before.1 + 2_000_000u64 { std.sys.Clock.sleep(std.time.nanos(100_000)) }
+                Host.say(15u64, cells.Room.now() - before.0, round)
+            }
+            settle(p)
+            cells.pool_halt(p)
+            std.tasks.Task.join_ok(move io)
+            std.tasks.Task.join_ok(move r)
+        }
+        cells.pool_drop(move p)
+    }
+}
+
+priv fn settle(p: cells.Pool<Bank.Msg>) needs { std.sys.Clock } {
+    while !(cells.pool_pending(p) == 0u64 && cells.pool_quiet(p) && cells.pool_pending(p) == 0u64) { std.sys.Clock.sleep(std.time.nanos(100_000)) }
+}
+
+priv fn paid_of(m: Bank.Msg) -> u64 { if m is .state__ { it } { it[0].paid } else { 0u64 } }
+priv fn paid_in(m: Branch) -> u64 { if m is .Bank(.state__ { it }) { it[0].paid } else { 0u64 } }
+priv fn ms(n: u64) -> std.time.Duration { std.time.nanos(n * 1_000_000u64) }
+
+/// `flying` messages make `hops` hops among `accounts` accounts, around the ring or at random.
+@export("demo_bench") pub fn demo_bench(random: u64, accounts: u64, hops: u64, flying: u64, workers: u64, shared: u64) {
+    provide { Host, cells.RegionSys, cells.Room.Regions, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: cells.Pool<Bank.Msg> = cells.pool_new<Bank.Msg>(accounts, workers, cells.Limits {})
+        cells.pool_open_all(p)
+        accounts_open(p, accounts, 1u64)
+        for i in 0u64..flying {
+            cells.pool_send(p, Bank.at(1u64, i * std.num.max(accounts / flying, 1u64) % accounts), Bank.msg_hop(hops / flying - 1u64, accounts, 1u64, if random == 1u64 { (i + 1u64) * 0x9E37_79B9u64 } else { 0u64 }))
+        }
+        let start = cells.Room.now()
+        scope {
+            let r = fork { cells.pool_run(p) }
+            while !cells.pool_quiet(p) { try { std.tasks.sleep(std.time.nanos(100_000))? } catch { std.tasks.Cancelled { .. } => break } }
+            Host.say(10u64, cells.Room.now() - start, cells.pool_handled(p))
+            cells.pool_halt(p)
+            std.tasks.Task.join_ok(move r)
+        }
+        cells.pool_drop(move p)
+        let _ = shared
+    }
+}
+
+/// Crashes `accounts` accounts `rounds` times each, with a payment behind every crash.
+@export("demo_bust") pub fn demo_bust(accounts: u64, rounds: u64, size: u64) {
+    provide { Host, cells.RegionSys, cells.Room.Regions, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: cells.Pool<Bank.Msg> = cells.pool_new<Bank.Msg>(accounts, 2u64, cells.Limits { max: 1_000_000u64 })
+        cells.pool_open_all(p)
+        accounts_open(p, accounts, 1u64)
+        for r in 0u64..rounds { for i in 0u64..accounts { cells.pool_send(p, Bank.at(1u64, i), Bank.msg_bust(size + r % 2u64)); cells.pool_send(p, Bank.at(1u64, i), Bank.msg_pay(1u64)) } }
+        let start = cells.Room.now()
+        scope {
+            let r = fork { cells.pool_run(p) }
+            while !cells.pool_quiet(p) { try { std.tasks.sleep(std.time.nanos(100_000))? } catch { std.tasks.Cancelled { .. } => break } }
+            Host.say(11u64, cells.read(p.crashes), cells.pool_handled(p))
+            Host.say(12u64, cells.Room.now() - start, 0u64)
+            cells.pool_halt(p)
+            std.tasks.Task.join_ok(move r)
+        }
+        cells.pool_drop(move p)
+    }
+}
+
+/// Serves as node 1 of machine `node`, with its part of the accounts of `on` machines: `ON` and `ACCOUNTS`. With `payments`, sends that many to `accounts` accounts once `wait` nodes are up.
+@export("demo_node") pub fn demo_node(node: u64, epoch: u64, addr: u64, seed_node: u64, seed_addr: u64, wait: u64, payments: u64, accounts: u64, asks: u64, hops: u64) {
+    provide { Host, cells.RegionSys, cells.Room.Regions, Tell, cells.Past.None, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.Clock.Live, Disk.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: cells.Pool<Branch> = cells.pool_new<Branch>(50_000u64, 2u64, cells.Limits { spin: std.time.nanos(Host.knob(0u64)) })
+        let w = cells.wire_new(cells.NodeSpec { node: node * 4u64 - 3u64, epoch, addr, seed_node: if seed_node == 0u64 { 0u64 } else { seed_node * 4u64 - 3u64 }, seed_addr })
+        let on = std.num.max(Host.knob(6u64), 1u64)
+        let up = try {
+            let udp = std.sys.Net.socket(.V4, .Datagram)?
+            defer std.sys.Net.close_quiet(move udp)
+            std.sys.Net.bind(udp, cells.sock(addr))?
+            let tcp = std.sys.Net.listen(cells.sock(addr), std.sys.ListenOptions { backlog: 64 })?
+            defer std.sys.Net.close_quiet(move tcp)
+            scope {
+                let s = fork { let _ = try cells.serve(p, w, udp, tcp) }
+                let io = fork { cells.job_run(p, 16u64) { job => Disk.perform(job) } }
+                // Before that it does not know which machine it is on.
+                while cells.wire_holds(w) == 0u64 { std.sys.Clock.sleep(std.time.millis(1)) }
+                accounts_open(p, std.num.max(Host.knob(7u64), 1u64), on)
+                let sent = payments == 0u64
+                let told = (0u64, 0u64, 0u64)
+                while true {
+                    try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => break }
+                    if !sent && cells.wire_alive(w) >= wait && cells.wire_holds(w) > 0u64 {
+                        sent = true
+                        try { std.tasks.sleep(std.time.seconds(1))? } catch { std.tasks.Cancelled { .. } => break }
+                        let start = cells.Room.now()
+                        for i in 0u64..payments { cells.pool_send(p, account(i % accounts, on), Bank.msg_pay(1u64)) }
+                        Host.say(6u64, payments, cells.Room.now() - start)
+                        // One message at a time between random accounts. It is over when nothing more is handled here.
+                        for _ in 0u64..(if hops > 0u64 { 3u64 } else { 0u64 }) {
+                            try { std.tasks.sleep(std.time.seconds(3))? } catch { std.tasks.Cancelled { .. } => break }
+                            let from = cells.Room.now()
+                            let last = (from, cells.pool_handled(p))
+                            let tokens = std.num.max(Host.knob(1u64), 1u64)
+                            let grind = Host.knob(2u64)
+                            // One account is kept busy for a while first, and nobody else should mind.
+                            if grind > 0u64 { cells.pool_send(p, account(Host.knob(3u64), on), Bank.msg_grind(grind)); try { std.tasks.sleep(std.time.millis(30))? } catch { std.tasks.Cancelled { .. } => break } }
+                            from = cells.Room.now()
+                            for i in 0u64..tokens { cells.pool_send(p, account(i + 10u64, on), Bank.msg_hop(hops / tokens - 1u64, accounts, on, (i + 1u64) * 0x9E37_79B9u64)) }
+                            while cells.Room.now() - last.0 < (if grind > 0u64 { 6_000_000_000u64 } else { 300_000_000u64 }) {
+                                try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => break }
+                                let n = cells.pool_handled(p)
+                                if n != last.1 { last = (cells.Room.now(), n) }
+                            }
+                            Host.say(21u64, hops, last.0 - from)
+                        }
+                        // Questions from as many accounts at a time as there are tokens.
+                        if Host.knob(4u64) > 0u64 {
+                            try { std.tasks.sleep(std.time.seconds(3))? } catch { std.tasks.Cancelled { .. } => break }
+                            let askers = std.num.max(Host.knob(1u64), 1u64)
+                            let from = cells.Room.now()
+                            let last = (from, cells.pool_handled(p))
+                            for i in 0u64..askers { cells.pool_send(p, cells.pool_start_as(p, i, Clerk.msg_start()), Clerk.msg_poll(Host.knob(4u64) / askers - 1u64, accounts, on, Host.knob(5u64))) }
+                            while cells.Room.now() - last.0 < 1_000_000_000u64 {
+                                try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => break }
+                                let n = cells.pool_handled(p)
+                                if n != last.1 { last = (cells.Room.now(), n) }
+                            }
+                            Host.say(22u64, Host.knob(4u64), last.0 - from)
+                        }
+                        if asks > 0u64 {
+                            try { std.tasks.sleep(std.time.seconds(3))? } catch { std.tasks.Cancelled { .. } => break }
+                            // Half ask for a slow job, half to be woken: each is worth 1 when its answer comes.
+                            for i in 0u64..asks { cells.pool_send(p, account(i % accounts, on), Bank.msg_save(4u64 + i % 2u64, ms(if i % 2u64 == 0u64 { 60_000u64 } else { 4_000u64 }))) }
+                            Host.say(16u64, asks, 0u64)
+                        }
+                    }
+                    if cells.pool_sum(p, paid_in) is .Some(paid) {
+                        let now = (cells.wire_holds(w), cells.pool_actors(p), paid)
+                        if now != told { told = now; Host.say(7u64, now.0, now.1); Host.say(8u64, paid, cells.pool_handled(p)) }
+                    }
+                }
+                std.tasks.Task.join_ok(move io)
+                std.tasks.Task.join_ok(move s)
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !up { Host.say(9u64, 0u64, 0u64) }
+        cells.pool_drop(move p)
+        cells.wire_drop(move w)
+    }
+}
+
+pub fn main() {}

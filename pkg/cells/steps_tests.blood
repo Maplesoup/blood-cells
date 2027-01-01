@@ -1,0 +1,24 @@
+namespace cells.steps_test
+
+@derive(bind.Pack) pub struct Old { n: u64, name: str, tags: Vec<str>, by: std.Map<str, u32> }
+@derive(bind.Pack, Eq) pub struct New { n: i64, name: Option<str>, tags: Vec<u64>, count: u64 }
+
+fn bytes_of<T: bind.Pack>(kind: u64, say: u64, t: T) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(kind, mut b.items); bind.Pack.pack(say, mut b.items); bind.Pack.pack(t, mut b.items); b }
+
+test "a packed state keeps its kind through a step, and what is no state of that type is refused" {
+    let by: std.Map<str, u32> = std.Map.new()
+    let _ = by.insert("a", 1u32)
+    let _ = by.insert("b", 2u32)
+    let old = bytes_of(70_000u64, 0u64, Old { n: 5, name: "x", tags: ["one", "three"], by })
+    assert cells.parted(old.view_of()) == .Some((70_000u64, 0u64))
+    let new = cells.stepped<Old, New>(old.view_of()) { move s =>
+        let Old { n, name, tags, by } = move s
+        New { n: n.to_i64(), name: cells.maybe(Option.Some(move name)) { move x => "$x!" }, tags: cells.each(move tags) { move t => t.len() }, count: cells.values(move by) { move v => v.to_u64() }.len() }
+    }
+    assert new is .Some(_)
+    let b = new ?? []
+    assert cells.parted(b.view_of()) == .Some((70_000u64, 0u64))
+    assert b == bytes_of(70_000u64, 0u64, New { n: 5, name: .Some("x!"), tags: [3, 5], count: 2 })
+    assert cells.stepped<Old, New>(old.view_of()[0u64..old.len() - 3u64]) { move s => let _ = move s; New { n: 0, name: .None, tags: [], count: 0 } } is .None
+    assert cells.parted([]) is .None
+}

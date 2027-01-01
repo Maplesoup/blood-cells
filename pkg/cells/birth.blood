@@ -1,0 +1,107 @@
+/// Numbers for actors that are started. None is ever given out twice, in the whole cluster, and nobody is asked for one: it holds
+/// the node that gave it out, the shard that the actor lives in, and a count that each node keeps for each shard. The
+/// count begins at a quarter of a million for each second of the clock, so a node that is started again goes on beyond what it gave out
+/// before, if that was fewer than so many a second in one shard and its clock was not set back. Nothing of this has to move along with a
+/// shard or be copied, and when the network splits both sides can go on.
+///
+/// The shard is one that this node holds, and that cannot leave until the actor is in it. So nothing gets there before
+/// its `start`.
+namespace cells
+
+// A key with this bit, which every kind has, is of an actor with a number that somebody chose. In the others there are 9 bits of the node
+// above it, 6 of the shard, and below it 48 of the count.
+priv const CHOSEN: u64 = 0x1_0000_0000_0000u64
+priv const BORN_NODE: u64 = 55u64
+priv const BORN_SHARD: u64 = 49u64
+priv const NODES: u64 = 510u64
+/// Of the 48 bits of a chosen number, those that say which one it is on its machine.
+pub const NAME_BITS: u64 = 41u64
+/// How many a worker takes at a time.
+priv const LITTER: u64 = 64u64
+/// 2026, in nanoseconds since 1970.
+priv const DAWN: u64 = 1_767_225_600_000_000_000u64
+
+/// Whether this key, or this number, is of an actor that was started.
+@inline pub fn is_born(key: u64) -> bool { key & CHOSEN == 0u64 && key > NUMBER }
+/// The machine that an actor is on. A chosen number has it above the rest.
+@inline pub fn machine_of(key: u64) -> u64 { if is_born(key) { machine_of_node((key >> BORN_NODE) - 1u64) } else { (key >> NAME_BITS) & 127u64 } }
+@inline pub fn born_shard(key: u64) -> u64 { (key >> BORN_SHARD) & 63u64 }
+priv fn born_key(node: u64, shard: u64, count: u64) -> u64 { if count > NUMBER { corrupt<()>() }; ((node + 1u64) << BORN_NODE) | (shard << BORN_SHARD) | count }
+
+pub struct Births {
+    /// `release`: of this program.
+    release: std.sync.Atomic<u64>, node: std.sync.Atomic<u64>, ready: std.sync.Atomic<u64>, turn: std.sync.Atomic<u64>
+    /// Of each shard: its count, whether it is here to stay, and how many workers are starting actors in it.
+    at: Vec<std.sync.Atomic<u64>>, open: Vec<std.sync.Atomic<u64>>, out: Vec<std.sync.Atomic<u64>>
+    /// In which shards each worker is doing that, a bit each.
+    held: Vec<std.sync.Atomic<u64>>
+    /// Which machines are there, a bit each, as [[machines_note]] was told last.
+    there: Vec<std.sync.Atomic<u64>>
+}
+pub fn births_new(lanes: u64) -> Births {
+    Births { release: std.sync.Atomic.new(0u64), node: std.sync.Atomic.new(0u64), ready: std.sync.Atomic.new(0u64), turn: std.sync.Atomic.new(0u64), at: atomics(SHARDS), open: atomics(SHARDS), out: atomics(SHARDS), held: atomics(lanes * STEP), there: atomics(2u64) }
+}
+pub fn machines_note(b: Births, all: (u64, u64)) { set(b.there[0u64], all.0); set(b.there[1u64], all.1) }
+/// In order, the one of `b` among them.
+pub fn machines_in(b: Births) -> Vec<u64> { let me = machine_of_node(read(b.node)); let (x, y) = (read(b.there[0u64]), read(b.there[1u64])); [m for m in 1u64..128u64 if m == me || (if m < 64u64 { x >> m } else { y >> (m - 64u64) }) % 2u64 == 1u64] }
+/// Counting begins, on `node`, at `wall` nanoseconds since 1970.
+pub fn births_begin(b: Births, node: u64, wall: u64) {
+    if node > NODES { corrupt<()>() }
+    set(b.node, node)
+    // 2^18 a second, which lasts until 2060.
+    let from = (if wall > DAWN { wall - DAWN } else { 0u64 }) / 1_000u64 * 4_096u64 / 15_625u64 / LITTER * LITTER
+    for s in 0u64..SHARDS { if read(b.at[s]) < from { set(b.at[s], from) } }
+    set(b.ready, 1u64)
+}
+
+/// Keeps `shard` here until [[births_done]], or says `false` when it is about to leave. Counting first and then looking, while whoever
+/// closes it does so first and then looks at the count, means that it is never left unseen.
+priv fn births_hold(b: Births, me: u64, shard: u64, surely: bool) -> bool {
+    let mask = peek(b.held[me * STEP])
+    let bit = 1u64 << shard
+    if mask & bit != 0u64 { return true }
+    bump(b.out[shard], 1u64)
+    if !surely && read(b.open[shard]) == 0u64 { lower(b.out[shard], 1u64); return false }
+    put(b.held[me * STEP], mask | bit)
+    true
+}
+/// What worker `me` has started is where it belongs.
+pub fn births_done(b: Births, me: u64) {
+    let mask = peek(b.held[me * STEP])
+    if mask == 0u64 { return }
+    put(b.held[me * STEP], 0u64)
+    for s in 0u64..SHARDS { if mask & (1u64 << s) != 0u64 { lower(b.out[s], 1u64) } }
+}
+/// The first of `LITTER` numbers, in each shard that is here in turn. With none it is `home`, where the actor lives that asks for it: that
+/// shard cannot leave before it has finished.
+priv fn births_take(b: Births, me: u64, home: u64) -> u64 {
+    let from = b.turn.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    for i in 0u64..SHARDS {
+        let s = (from + i) % SHARDS
+        if read(b.open[s]) != 0u64 && births_hold(b, me, s, false) { return births_first(b, s) }
+    }
+    if home >= SHARDS { return 0u64 }
+    let _ = births_hold(b, me, home, true)
+    births_first(b, home)
+}
+priv fn births_first(b: Births, shard: u64) -> u64 { born_key(read(b.node), shard, added(b.at[shard], LITTER)) }
+priv fn added(a: std.sync.Atomic<u64>, n: u64) -> u64 { a.fetch_add(n, std.sync.Ordering.SeqCst) }
+
+/// What a worker has at hand for whoever starts an actor; `used` when somebody did. Without `births` it just counts on, for a test's `World`.
+pub linear struct Kit { births: Option<std.sync.Shared<Births>> = .None, me: u64 = 0u64, next: u64 = 0u64, used: bool = false, asker: Asker = Asker {} }
+pub fn kit_new(b: std.sync.Shared<Births>, me: u64) -> Kit { Kit { births: .Some(std.sync.Shared.share(b)), me } }
+pub fn kit_drop(move k: Kit) { let Kit { births, .. } = move k; if move births is .Some(b) { std.sync.Shared.release(move b) } }
+priv fn kit_next(mut k: Kit, home: u64) -> u64 {
+    k.used = true
+    if k.births is .Some(b) {
+        let (me, next) = (k.me, k.next)
+        k.next = std.sync.Shared.with(b) { b => if next % LITTER != 0u64 && births_hold(b, me, born_shard(next), false) { next } else { births_take(b, me, home) } }
+    }
+    let n = k.next
+    k.next = n + 1u64
+    n
+}
+
+/// A number for people. In a test's story they are `new1`, `new2` and so on.
+pub fn short_number(n: u64) -> str { if is_born(n) && n < WORLD_FIRST + 0x1_0000_0000u64 { "new${n - WORLD_FIRST + 1u64}" } else { "$n" } }
+priv const WORLD_FIRST: u64 = 1u64 << 55u64

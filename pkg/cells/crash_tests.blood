@@ -1,0 +1,100 @@
+/// What a crash costs while a release is on trial, and the guide's example of what is kept through any.
+namespace cells.kept
+
+@derive(bind.Pack) pub struct Till6 { n: u64 = 0 }
+@derive(cells.Actor)
+pub service Tills6 {
+    fn start(_me: cells.Id<Till6>) -> Till6 { Till6 {} }
+    fn put(mut s: Till6, n: u64) -> u64 { s.n += n; s.n }
+}
+
+test "one that crashes on trial starts afresh, and goes back as it came" {
+    let ill: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new(0u64) for _ in 0u64..4u64]
+    provide { std.sys.Clock.Live, cells.Room = cells.Room.Sick(ill, 0u64), std.tasks.Tasks = std.tasks.PoolTasks } {
+        for trial in [true, false] {
+            let ok = cells.local(cells.Limits { max: 100 }) { p: cells.Pool<Tills6.Msg> =>
+                let long = std.time.seconds(20)
+                let (a, b) = (cells.pool_start_as(p, 1, Tills6.msg_start()), cells.pool_start_as(p, 2, Tills6.msg_start()))
+                let _ = cells.pool_ask(p, a, Tills6.msg_put(7), long)
+                let _ = cells.pool_ask(p, b, Tills6.msg_put(9), long)
+                cells.pool_trial(p, trial)
+                for t in [a, b] { let s = cells.shard_of(cells.key_of(t)); cells.shard_close(p, s); while true { if move cells.shard_empty(p, s) is .Some(all) { cells.shard_open(p, s, all); break } } }
+                ill[1].store(1u64, std.sync.Ordering.SeqCst)
+                let down = cells.pool_ask(p, a, Tills6.msg_put(5), long) is .Down
+                let after = cells.pool_ask(p, a, Tills6.msg_put(1), long) is .Got(1) && cells.pool_ask(p, b, Tills6.msg_put(1), long) is .Got(10)
+                let kept: Vec<u64> = []
+                for t in [a, b] { let s = cells.shard_of(cells.key_of(t)); cells.shard_close(p, s); while true { if move cells.shard_empty(p, s) is .Some(all) { for (_, k) in all { kept.push(k.safe.len()) }; cells.shard_open(p, s, all); break } } }
+                down && after && kept.len() == 2 && (kept[0] > 0) == trial && kept[1] == 0
+            }
+            assert ok
+        }
+    }
+}
+
+// ---- The guide's example ----
+
+@derive(cells.Jobs)
+pub shareable service Books {
+    /// Sells the seat to `who` unless somebody has it, and answers who has it now: 0 if that cannot be told. Safe to ask again.
+    fn sell(show: u64, seat: u64, who: u64) -> u64
+}
+layer Books.Files: Books needs { std.sys.Fs } {
+    fn sell(show: u64, seat: u64, who: u64) -> u64 {
+        let path = "sold/$show-$seat"
+        let _ = try std.sys.Fs.make_dir_all("sold")
+        // Of all who try, only one makes the file.
+        try { let f = std.sys.Fs.open(path, .CreateNew)?; defer std.sys.Fs.close_quiet(move f); std.sys.Fs.write_all(f, std.bytes.of_str("$who").view_of())? } catch { _ => () }
+        try { std.num.parse_u64(std.sys.Fs.read_text(path)?)? } catch { _ => 0 }
+    }
+}
+
+@derive(bind.Pack) pub struct Show { owners: Map<u64, u64> = Map.new() }
+
+@derive(cells.Actor)
+pub service Shows {
+    fn start(_me: cells.Id<Show>) -> Show { Show {} }
+
+    fn buy(s: Show, seat: u64, who: u64, mut ctx: cells.Context<Show>) -> cells.Later<bool> {
+        if s.owners.lookup(seat) is .Some(o) { return cells.now(o == who) }
+        ctx.run(Books.job_sell(ctx.me.number, seat, who), std.time.seconds(5), Shows.then_sold(seat, who))
+    }
+    fn sold(mut s: Show, reply: cells.Reply<u64>, seat: u64, who: u64) -> bool {
+        if reply is .Got(o) && o != 0 { s.owners.insert(seat, o); return o == who }
+        false
+    }
+}
+
+@derive(bind.Pack) pub struct Fan { has: Vec<u64> = [], left: u64 = 0 }
+@derive(cells.Actor)
+pub service Fans {
+    fn start(_me: cells.Id<Fan>) -> Fan { Fan {} }
+    fn want(mut _s: Fan, seat: u64, mut ctx: cells.Context<Fan>) { ctx.ask(Shows.at(1, 1), Shows.msg_buy(seat, ctx.me.number), std.time.seconds(20), Fans.then_told(seat, 3)) }
+    fn told(mut s: Fan, reply: cells.Reply<bool>, seat: u64, tries: u64, mut ctx: cells.Context<Fan>) {
+        if reply is .Got(true) { if !s.has.contains(seat) { s.has.push(seat) } }
+        else if tries > 0 { ctx.ask(Shows.at(1, 1), Shows.msg_buy(seat, ctx.me.number), std.time.seconds(20), Fans.then_told(seat, tries - 1)) }
+    }
+    fn has(s: Fan) -> Vec<u64> { s.has.clone() }
+}
+@derive(cells.Kinds) pub enum House { Shows(Shows.Msg), Fans(Fans.Msg) }
+
+layer Books.Fake(move all: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>): Books {
+    fn sell(show: u64, seat: u64, who: u64) -> u64 { let _ = show; std.sync.Shared.with(all) { a => a.with { mut m => if m.lookup(seat) is .Some(o) { o } else { m.insert(seat, who); who } } } }
+}
+
+@trials(500)
+prop "no seat is sold twice, though the show crashes and forgets" {
+    let all = std.sync.Shared.new(std.sync.Mutex.new(Map.new<u64, u64>()))
+    let w: cells.World<House> = cells.world()
+    provide { Books.Fake(std.sync.Shared.share(all)) } {
+        let _ = w.start_as(1, Shows.msg_start())
+        for f in 1u64..5 { let _ = w.start_as(f, Fans.msg_start()); for _ in 0u64..3 { w.send(Fans.at(1, f), Fans.msg_want(1 + Gen.below(5))) } }
+        w.run_with(cells.Trouble { crash: 4, steady: [cells.any(Fans.at(1, f)) for f in 1u64..5] }, { job => .Some(Books.perform(job)) })
+    }
+    let seen: Vec<u64> = []
+    for f in 1u64..5 { for seat in w.look(Fans.at(1, f), Fans.msg_has()) {
+        w.check(!seen.contains(seat), "one owner for each seat")
+        seen.push(seat)
+        w.check(std.sync.Shared.with(all) { a => a.with { mut m => (m.lookup(seat) ?? 0) == f } }, "whoever was told so has it")
+    } }
+    std.sync.Shared.release_with(move all) { move a => let _ = std.sync.Mutex.into_inner(move a) }
+}

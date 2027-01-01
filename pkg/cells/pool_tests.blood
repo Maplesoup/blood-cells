@@ -1,0 +1,145 @@
+namespace cells
+
+/// A state with text of its own, and messages with and without memory behind them.
+@derive(bind.Pack) pub struct Tally { count: u64, words: str }
+
+@derive(Actor)
+pub service Count {
+    fn start(_me: Id<Tally>) -> Tally { Tally { count: 0u64, words: "" } }
+    fn add(mut s: Tally, n: u64) { s.count += n }
+    fn word(mut s: Tally, move t: str) { s.count += 1u64; s.words.push(t) }
+    fn fan(mut _s: Tally, a: u64, b: u64, mut ctx: Context<Tally>) {
+        ctx.send(Count.at(1, a), Count.msg_add(1u64))
+        ctx.send(Count.at(1, b), Count.msg_word("a word too long to be kept inside the message itself"))
+    }
+    fn spin(mut s: Tally, n: u64) { let x = 1u64; for _ in 0u64..n { x = (x ^ (x << 13u64)) ^ (x >> 7u64) }; s.count += 1u64 + x / 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+/// To the pool, the actor with this number.
+fn key_for(n: u64) -> u64 { key_of(Count.at(1, n)) }
+
+fn count_start(p: Pool<Count.Msg>, n: u64) { let _ = pool_start_as(p, n, Count.msg_start()) }
+
+priv fn counted(m: Count.Msg) -> u64 { if m is .state__ { it } { it[0u64].count } else { 0u64 } }
+
+/// What `key` has counted in a pool that has gone quiet.
+fn count_in(p: Pool<Count.Msg>, key: u64) -> u64 {
+    let i = p.doors[shard_of(key_for(key))].with { mut d => d.map.get(key_for(key)) ?? NOBODY }
+    if i == NOBODY { return 0u64 }
+    let seat = Mailbox.swap_own<Mail<Count.Msg>, Option<Seat<Count.Msg>>>(p.slots[i].mail, .None)
+    let n = if seat is .Some(s) { counted(s.state) } else { 0u64 }
+    let _ = Mailbox.swap_own<Mail<Count.Msg>, Option<Seat<Count.Msg>>>(p.slots[i].mail, move seat)
+    n
+}
+
+fn nap(ns: u64) needs { std.tasks.Tasks } { try { std.tasks.sleep(std.time.nanos(ns))? } catch { std.tasks.Cancelled { .. } => () } }
+
+test "a crashing pool of any type handles every message once" (seed: u64) {
+    let limits = Limits { retry: 1_000_000u64, max: 1_000_000_000u64, batch: 3u64 }
+    let p: Pool<Count.Msg> = provide { std.sys.Clock.Live, Room.Plain } { pool_new<Count.Msg>(64u64, 4u64, limits) }
+    pool_open_all(p)
+    provide { std.sys.Clock.Live, Room.Chaos(std.sync.Atomic.new((seed + 7u64) * 0xD1B5_4A33u64), 20u64), std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let r = fork { pool_run(p) }
+            for i in 0u64..20u64 { count_start(p, i); if i < 4u64 { count_start(p, 100u64 + i); count_start(p, 200u64 + i) } }
+            for i in 0u64..400u64 { tell(p, key_for(i % 20u64), .fan { a: 100u64 + i % 4u64, b: 200u64 + i % 4u64 }); if i % 37u64 == seed % 37u64 { nap(30_000u64) } }
+            while !pool_quiet(p) { nap(50_000u64) }
+            pool_halt(p)
+            std.tasks.Task.join_ok(move r)
+        }
+    }
+    let a = 0u64
+    let b = 0u64
+    for i in 0u64..4u64 { a += count_in(p, 100u64 + i); b += count_in(p, 200u64 + i) }
+    assert a == 400u64 && b == 400u64
+    assert read(p.dead) == 0u64 && pool_handled(p) >= 1228u64
+    provide { std.sys.Clock.Live, Room.Plain } { pool_drop(move p) }
+}
+
+/// Carries letters that found no open door to the pool that has the shard, as nodes do.
+fn ferry(from: Pool<Count.Msg>, to: Pool<Count.Msg>) -> u64 {
+    let n = 0u64
+    let batch: Vec<Mail<Count.Msg>> = Vec.new()
+    let _ = std.sync.Channel.drain(from.away, mut batch)
+    for m in move batch { let Mail { key, msg } = move m; tell(to, key, move msg); n += 1u64 }
+    n
+}
+
+test "shards move between two busy pools and nothing is lost or doubled" (seed: u64) {
+    let limits = Limits { retry: 1_000_000u64, max: 1_000_000_000u64, batch: 5u64 }
+    let a: Pool<Count.Msg> = provide { std.sys.Clock.Live, Room.Plain } { pool_new<Count.Msg>(400u64, 2u64, limits) }
+    let b: Pool<Count.Msg> = provide { std.sys.Clock.Live, Room.Plain } { pool_new<Count.Msg>(400u64, 2u64, limits) }
+    pool_open_all(a)
+    let moved = 0u64
+    let x = (seed + 1u64) * 0x9E37_79B9u64
+    let moves = 0u64
+    provide { std.sys.Clock.Live, Room.Chaos(std.sync.Atomic.new((seed + 7u64) * 0xD1B5_4A33u64), 30u64), std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let ra = fork { pool_run(a) }
+            let rb = fork { pool_run(b) }
+            for i in 0u64..60u64 { if i < 30u64 { count_start(a, i) }; if i < 10u64 { count_start(a, 3000u64 + i) }; count_start(a, 1000u64 + i); count_start(a, 2000u64 + i) }
+            // 1 while the shard is in `b`; a closed one is 2 on its way there and 3 on its way back.
+            let place: Vec<u64> = [0u64 for _ in 0u64..SHARDS]
+            let sent = 0u64
+            let calm = 0u64
+            while calm < 20u64 {
+                x = x ^ (x << 13u64)
+                x = x ^ (x >> 7u64)
+                x = x ^ (x << 17u64)
+                if sent < 3000u64 {
+                    for _ in 0u64..5u64 {
+                        let m: Count.Msg = if sent % 9u64 == 0u64 { .spin { n: 20_000u64 } } else { .fan { a: 1000u64 + sent % 60u64, b: 2000u64 + sent % 60u64 } }
+                        let key = if sent % 9u64 == 0u64 { 3000u64 + sent % 10u64 } else { sent % 30u64 }
+                        if (x >> 40u64) % 2u64 == 0u64 { tell(a, key_for(key), move m) } else { tell(b, key_for(key), move m) }
+                        sent += 1u64
+                    }
+                }
+                let s = (x >> 11u64) % SHARDS
+                if place[s] == 0u64 && sent < 3000u64 { shard_close(a, s); place[s] = 2u64 } else if place[s] == 1u64 && sent < 3000u64 { shard_close(b, s); place[s] = 3u64 }
+                for k in 0u64..SHARDS {
+                    if place[k] == 2u64 { if move shard_empty(a, k) is .Some(all) { moved += all.len(); shard_open(b, k, all); place[k] = 1u64; moves += 1u64 } }
+                    else if place[k] == 3u64 { if move shard_empty(b, k) is .Some(all) { moved += all.len(); shard_open(a, k, all); place[k] = 0u64; moves += 1u64 } }
+                }
+                let carried = ferry(a, b) + ferry(b, a)
+                calm = if carried == 0u64 && sent >= 3000u64 && pool_quiet(a) && pool_quiet(b) { calm + 1u64 } else { 0u64 }
+                nap(20_000u64)
+            }
+            pool_halt(a)
+            pool_halt(b)
+            std.tasks.Task.join_ok(move ra)
+            std.tasks.Task.join_ok(move rb)
+        }
+    }
+    let one = 0u64
+    let two = 0u64
+    let spun = 0u64
+    for i in 0u64..60u64 { one += count_in(a, 1000u64 + i) + count_in(b, 1000u64 + i); two += count_in(a, 2000u64 + i) + count_in(b, 2000u64 + i) }
+    for i in 0u64..10u64 { spun += count_in(a, 3000u64 + i) + count_in(b, 3000u64 + i) }
+    assert one == 2666u64 && two == 2666u64 && spun == 334u64
+    assert moves > 50u64 && read(a.dead) + read(b.dead) == 0u64
+    provide { std.sys.Clock.Live, Room.Plain } { pool_drop(move a) }
+    provide { std.sys.Clock.Live, Room.Plain } { pool_drop(move b) }
+}
+
+fn step_up(a: std.sync.Atomic<u64>) -> u64 { a.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+
+/// Crashes the next handlers of an actor, as many as its number says.
+layer Room.Sick(ill: Vec<std.sync.Atomic<u64>>, rate: u64): Room needs { std.sys.Clock } {
+    fn table(_n: u64) -> u64 { 0u64 }
+    fn done(_first: u64, _n: u64) {}
+    fn enter(_id: u64) {}
+    fn leave() {}
+    fn detach(_xs: [u8]) {}
+    fn adopt(_id: u64, _xs: [u8]) {}
+    fn kill(_id: u64) {}
+    /// Time flies here, so that nobody waits long for a second try.
+    fn now() -> u64 { std.sys.Clock.now() * 20u64 }
+    fn wall() -> u64 { std.time.wall_ns().to_u64() }
+    fn fault(key: u64) -> bool {
+        // Those who only listen stay well. Word `0` turns random crashes on and off.
+        if key >= 4000u64 { return false }
+        if read(ill[key]) > 0u64 { lower(ill[key], 1u64); return true }
+        if read(ill[0u64]) == 0u64 { return false }
+        blend(step_up(ill[1u64]) + rate) % 6u64 == 0u64
+    }
+}

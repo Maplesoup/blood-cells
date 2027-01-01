@@ -1,0 +1,454 @@
+/// One node's view of a cluster: who is in it, who is up, and ordered links to each. It holds no
+/// socket, thread or clock. A caller passes in time and frames and carries out what lands in `out` and
+/// `events`, so the simulator and the real network run the same code. Times are in milliseconds.
+///
+/// Failure detection follows SWIM: ping one member at a time, ask others to try before suspecting it,
+/// and let news ride on every frame. A link numbers its messages, so nothing is delivered twice or out
+/// of order, and whatever a dead node may have missed comes back as `Failed`.
+namespace cells
+
+@derive(Copy, Eq, bind.Pack) pub enum Health { Alive, Suspect, Dead }
+
+/// What is known of a node. A later life (`epoch`) beats an earlier one, then a later `inc`, by which a
+/// node answers a false report of its death, then the worse health.
+@derive(Copy, bind.Pack) pub struct Rumour { node: u64, epoch: u64, inc: u64, health: Health, port: u64, away: bool = false, release: u64 = 0u64 }
+
+@derive(bind.Pack) pub enum Body {
+    Ping { seq: u64 },
+    Ack { seq: u64 },
+    /// Please ping `target` and pass its answer on.
+    PingFor { seq: u64, target: u64 },
+    /// `count` messages numbered from `seq` on, packed one after another in `some`, each behind the address it is for.
+    /// With `hurry` the sender waits to hear that they have come.
+    Data { session: u64, seq: u64, hurry: bool, count: u64, some: Vec<u8> },
+    /// Every message of `session` up to `upto` has arrived.
+    Got { session: u64, upto: u64 },
+}
+
+/// `life` is the receiver's epoch as the sender knows it, `0` for unknown: a later life ignores
+/// messages meant for an earlier one. `schema` names the message types both ends must share.
+@derive(bind.Pack) pub struct Frame { schema: u64, me: Rumour, life: u64, news: Vec<Rumour>, body: Body }
+
+pub enum Event {
+    Deliver { from: u64, to: u64, bytes: Vec<u8> },
+    /// The node died or restarted before confirming this. It may or may not have arrived, unless it `never` left.
+    Failed { node: u64, to: u64, bytes: Vec<u8>, never: bool },
+    Up { node: u64, epoch: u64 },
+    Down { node: u64, epoch: u64 },
+}
+
+pub struct Pending { seq: u64, to: u64, bytes: Vec<u8> }
+
+/// Both directions of the conversation with one node.
+pub struct Link {
+    session: u64 = 1u64
+    next: u64 = 1u64
+    /// Sent or waiting to be, oldest first, until confirmed.
+    waiting: std.VecDeque<Pending> = std.VecDeque.new()
+    /// How many of `waiting` have been sent.
+    flying: u64 = 0u64
+    /// The last number ever sent in this session, in vain or not.
+    flown: u64 = 0u64
+    /// When the oldest was last sent, and how often in vain.
+    sent_at: u64 = 0u64
+    tries: u64 = 0u64
+    in_epoch: u64 = 0u64
+    in_session: u64 = 0u64
+    in_next: u64 = 1u64
+    /// Whether the last message waiting is to be confirmed at once, and up to where others were confirmed.
+    hurry: bool = false
+    in_told: u64 = 0u64
+    /// What arrived before its turn, by number.
+    early: std.Map<u64, Pending> = std.Map.new()
+}
+
+/// `greeted` counts the full lists sent to this life of it.
+pub struct Member { is: Rumour, since: u64, told: u64, greeted: u64 = 0u64, link: Link }
+
+priv struct Probe { node: u64, seq: u64, at: u64, asked: bool }
+priv struct Relay { seq: u64, node: u64, for_seq: u64, at: u64 }
+
+pub struct Cluster {
+    me: Rumour
+    schema: u64
+    /// More lets a slow link carry more, and a node that dies take more with it.
+    window: u64 = WINDOW
+    members: Vec<Member> = []
+    out: Vec<(u64, Frame)> = []
+    events: Vec<Event> = []
+    rng: u64
+    seq: u64 = 0u64
+    probe: Option<Probe> = .None
+    relays: Vec<Relay> = []
+    next_probe: u64 = 0u64
+    turn: u64 = 0u64
+    /// Where the round of the living goes on.
+    round: u64 = 0u64
+    /// Nodes named by hand to join through, greeted again until heard of.
+    seeds: Vec<u64> = []
+    next_greet: u64 = 0u64
+}
+
+pub const PROBE_EVERY: u64 = 200u64
+/// How long a ping may take before others are asked to try.
+pub const PING_WAIT: u64 = 70u64
+/// How long a suspect has to deny its death.
+pub const SUSPECT_FOR: u64 = 1000u64
+pub const RESEND_AFTER: u64 = 150u64
+/// Messages in flight on one link unless told otherwise, and waiting on it in all.
+pub const WINDOW: u64 = 1024u64
+/// How far ahead of its turn a message may arrive.
+priv const EARLY: u64 = 65_536u64
+pub const LINK_MAX: u64 = 65_536u64
+priv const NEWS: u64 = 6u64
+/// Messages confirmed together. Fewer wait for the next tick.
+priv const GOT_EVERY: u64 = 128u64
+/// How often each piece of news is passed on.
+priv const TELL: u64 = 12u64
+
+pub fn cluster_new(node: u64, epoch: u64, port: u64, schema: u64, seed: u64) -> Cluster {
+    Cluster { me: Rumour { node, epoch, inc: 0u64, health: .Alive, port }, schema, rng: (seed ^ 0x9E37_79B9_7F4A_7C15u64) | 1u64 }
+}
+
+priv fn dice(mut c: Cluster, n: u64) -> u64 {
+    c.rng = c.rng ^ (c.rng << 13u64)
+    c.rng = c.rng ^ (c.rng >> 7u64)
+    c.rng = c.rng ^ (c.rng << 17u64)
+    (c.rng >> 11u64) % n
+}
+
+/// Tells everybody again how this node is.
+priv fn announce(mut c: Cluster) { c.me.inc += 1u64; for k in 0u64..c.members.len() { c.members[k].told = 0u64 } }
+/// Says whether this node wants actors. One that is `away` owns nothing and still answers.
+pub fn cluster_away(mut c: Cluster, away: bool) { if c.me.away != away { c.me.away = away; announce(mut c) } }
+/// Says that this node goes for good, so that nobody waits to hear from it.
+pub fn cluster_bye(mut c: Cluster) { c.me.away = true; c.me.health = .Dead; announce(mut c) }
+/// The oldest release of the program among the live nodes, this one included.
+pub fn oldest_release(c: Cluster) -> u64 { let n = c.me.release; for m in c.members { if m.is.health != .Dead { n = std.num.min(n, m.is.release) } }; n }
+/// The release that runs on `node`.
+pub fn release_at(c: Cluster, node: u64) -> u64 { if index_of(c, node) is .Some(i) { c.members[i].is.release } else { c.me.release } }
+
+pub fn index_of(c: Cluster, node: u64) -> Option<u64> {
+    for i in 0u64..c.members.len() { if c.members[i].is.node == node { return .Some(i) } }
+    .None
+}
+
+priv fn rank(h: Health) -> u64 { match h { .Alive => 0u64, .Suspect => 1u64, .Dead => 2u64 } }
+
+priv fn newer(a: Rumour, b: Rumour) -> bool {
+    if a.epoch != b.epoch { return a.epoch > b.epoch }
+    if a.inc != b.inc { return a.inc > b.inc }
+    rank(a.health) > rank(b.health)
+}
+
+/// Gives back everything unconfirmed on link `i` and starts it over.
+priv fn break_link(mut c: Cluster, i: u64) {
+    let node = c.members[i].is.node
+    let flown = c.members[i].link.flown
+    while c.members[i].link.waiting.pop_front() is .Some(p) {
+        let Pending { seq, to, bytes } = move p
+        c.events.push(.Failed { node, to, bytes, never: seq > flown })
+    }
+    c.members[i].link.flown = 0u64
+    c.members[i].link.session += 1u64
+    c.members[i].link.next = 1u64
+    c.members[i].link.flying = 0u64
+    c.members[i].link.tries = 0u64
+}
+
+/// A node that has just started knows nothing, so old news is news again.
+priv fn tell_all_again(mut c: Cluster) { for k in 0u64..c.members.len() { c.members[k].told = 0u64 } }
+
+/// Takes in one rumour, whoever told it.
+pub fn hear(mut c: Cluster, now: u64, r: Rumour) {
+    if r.node == c.me.node {
+        if r.epoch == c.me.epoch && r.inc >= c.me.inc && r.health != .Alive { c.me.inc = r.inc + 1u64 }
+        return
+    }
+    let .Some(i) = index_of(c, r.node) else {
+        tell_all_again(mut c)
+        c.members.push(Member { is: r, since: now, told: 0u64, link: Link {} })
+        if r.health != .Dead { c.events.push(.Up { node: r.node, epoch: r.epoch }) }
+        return
+    }
+    let was = c.members[i].is
+    if !newer(r, was) { return }
+    if r.epoch != was.epoch { tell_all_again(mut c); c.members[i].greeted = 0u64 }
+    c.members[i].is = r
+    if r.away != was.away && r.health != .Dead { c.events.push(.Up { node: r.node, epoch: r.epoch }) }
+    c.members[i].told = 0u64
+    if r.health != was.health || r.epoch != was.epoch { c.members[i].since = now }
+    if r.epoch != was.epoch || (r.health == .Dead && was.health != .Dead) {
+        break_link(mut c, i)
+        if was.health != .Dead { c.events.push(.Down { node: was.node, epoch: was.epoch }) }
+    }
+    if r.health != .Dead && (was.health == .Dead || r.epoch != was.epoch) { c.events.push(.Up { node: r.node, epoch: r.epoch }) }
+}
+
+/// Queues a frame for `node` with the least told news, and with any bad news of itself.
+priv fn post_frame(mut c: Cluster, node: u64, move body: Body) {
+    let news: Vec<Rumour> = []
+    let life = 0u64
+    if index_of(c, node) is .Some(i) {
+        life = c.members[i].is.epoch
+        if c.members[i].is.health != .Alive { news.push(c.members[i].is) }
+    }
+    // A node just met gets the whole list, so that it can act on it at once.
+    let most = NEWS
+    if index_of(c, node) is .Some(i) && c.members[i].greeted < 3u64 { c.members[i].greeted += 1u64; most = c.members.len() }
+    while news.len() < most {
+        let best = c.members.len()
+        for i in 0u64..c.members.len() {
+            let m = c.members[i]
+            if m.is.node == node || (m.told >= TELL && most == NEWS) { continue }
+            let had = false
+            for n in news { if n.node == m.is.node { had = true } }
+            if !had && (best == c.members.len() || m.told < c.members[best].told) { best = i }
+        }
+        if best == c.members.len() { break }
+        news.push(c.members[best].is)
+        c.members[best].told += 1u64
+    }
+    c.out.push((node, Frame { schema: c.schema, me: c.me, life, news: move news, body: move body }))
+}
+
+priv const GREET_EVERY: u64 = 300u64
+
+/// Joins through `node`: the next tick greets it, and later ones go on until something is heard of it.
+pub fn greet(mut c: Cluster, node: u64) { c.seeds.push(node) }
+
+/// Messages and bytes that travel in one frame.
+const BUNDLE: u64 = 128u64
+priv const BUNDLE_BYTES: u64 = 32_768u64
+
+/// The frames to send now, by node. Messages wait for this, so that those of one moment share a frame.
+pub fn sail(mut c: Cluster, now: u64) -> Vec<(u64, Frame)> {
+    for i in 0u64..c.members.len() { pump(mut c, now, i) }
+    std.mem.take(mut c.out)
+}
+
+/// Sends what the window lets fly on link `i`.
+priv fn pump(mut c: Cluster, now: u64, i: u64) {
+    let node = c.members[i].is.node
+    while c.members[i].link.flying < std.num.min(c.members[i].link.waiting.len(), c.window) {
+        let at = c.members[i].link.flying
+        let session = c.members[i].link.session
+        let end = std.num.min(std.num.min(c.members[i].link.waiting.len(), c.window), at + BUNDLE)
+        let seq = 0u64
+        let size = 0u64
+        let some: Vec<u8> = Vec.with_capacity<u8>((end - at) * 40u64)
+        let n = 0u64
+        for k in at..end {
+            let .Some(p) = c.members[i].link.waiting.get(k) else { break }
+            if k == at { seq = p.seq } else if size + p.bytes.len() > BUNDLE_BYTES { break }
+            size += p.bytes.len()
+            bind.Pack.pack(p.to, mut some.items)
+            bind.Pack.pack(p.bytes, mut some.items)
+            n += 1u64
+        }
+        if n == 0u64 { break }
+        if at == 0u64 { c.members[i].link.sent_at = now }
+        c.members[i].link.flying += n
+        c.members[i].link.flown = std.num.max(c.members[i].link.flown, seq + n - 1u64)
+        let hurry = c.members[i].link.hurry && at + n == c.members[i].link.waiting.len()
+        if hurry { c.members[i].link.hurry = false }
+        post_frame(mut c, node, .Data { session, seq, hurry, count: n, some })
+    }
+}
+
+/// Sends `bytes` to actor `to` on `node`, in its life `epoch` or in any for `0`. `false` when that life is
+/// over, the node is unknown or dead, or too much waits already.
+pub fn cluster_send(mut c: Cluster, now: u64, node: u64, epoch: u64, to: u64, move bytes: Vec<u8>) -> bool {
+    let .Some(i) = index_of(c, node) else { return false }
+    let is = c.members[i].is
+    if is.health == .Dead || (epoch != 0u64 && is.epoch != epoch) || c.members[i].link.waiting.len() >= LINK_MAX { return false }
+    let seq = c.members[i].link.next
+    c.members[i].link.next += 1u64
+    c.members[i].link.waiting.push_back(Pending { seq, to, bytes: move bytes })
+    true
+}
+
+/// The connection to `node` is new: whatever flew on the last one may be gone.
+pub fn reconnected(mut c: Cluster, now: u64, node: u64) {
+    if index_of(c, node) is .Some(i) { c.members[i].link.flying = 0u64 }
+}
+
+/// Tells member `i` how far its messages have come.
+priv fn confirm(mut c: Cluster, i: u64) {
+    let upto = c.members[i].link.in_next - 1u64
+    c.members[i].link.in_told = upto
+    let session = c.members[i].link.in_session
+    let node = c.members[i].is.node
+    post_frame(mut c, node, .Got { session, upto })
+}
+
+/// Has the messages waiting for `node` confirmed as soon as they come.
+pub fn hasten(mut c: Cluster, node: u64) { if index_of(c, node) is .Some(i) { c.members[i].link.hurry = true } }
+
+/// Takes in message `seq` of the session under way with member `i`, passing on what is now in turn.
+priv fn take_one(mut c: Cluster, i: u64, seq: u64, to: u64, move bytes: Vec<u8>) {
+    let node = c.members[i].is.node
+    if seq == c.members[i].link.in_next {
+        c.members[i].link.in_next += 1u64
+        c.events.push(.Deliver { from: node, to, bytes })
+        while c.members[i].link.early.len() > 0u64 {
+            let want = c.members[i].link.in_next
+            let .Some(p) = c.members[i].link.early.remove(want) else { break }
+            let Pending { to: to2, bytes: bytes2, .. } = move p
+            c.members[i].link.in_next += 1u64
+            c.events.push(.Deliver { from: node, to: to2, bytes: bytes2 })
+        }
+    } else if seq > c.members[i].link.in_next && seq < c.members[i].link.in_next + EARLY {
+        let _ = c.members[i].link.early.insert(seq, Pending { seq, to, bytes })
+    }
+}
+
+pub fn on_frame(mut c: Cluster, now: u64, move f: Frame) {
+    let Frame { schema, me: them, life, news, body } = move f
+    if schema != c.schema || them.node == c.me.node { return }
+    if index_of(c, them.node) is .Some(i) && c.members[i].is.epoch > them.epoch { return }
+    hear(mut c, now, them)
+    for r in news { hear(mut c, now, r) }
+    // Meant for an earlier life of this node.
+    if life != 0u64 && life != c.me.epoch { return }
+    let .Some(i) = index_of(c, them.node) else { return }
+    let node = them.node
+    match move body {
+        .Ping { seq } => post_frame(mut c, node, .Ack { seq })
+        .PingFor { seq, target } => {
+            c.seq += 1u64
+            let mine = c.seq
+            c.relays.push(Relay { seq: mine, node, for_seq: seq, at: now })
+            post_frame(mut c, target, .Ping { seq: mine })
+        }
+        .Ack { seq } => {
+            if c.probe is .Some(p) && p.seq == seq { c.probe = .None }
+            for k in 0u64..c.relays.len() {
+                if c.relays[k].seq == seq {
+                    let (back, for_seq) = (c.relays[k].node, c.relays[k].for_seq)
+                    post_frame(mut c, back, .Ack { seq: for_seq })
+                    break
+                }
+            }
+        }
+        .Data { session, seq: first, hurry, count, some } => {
+            // A node held dead must first deny it, or it could be heard after its messages were given up.
+            if c.members[i].is.health == .Dead { post_frame(mut c, node, .Ack { seq: 0u64 }); return }
+            let l = (c.members[i].link.in_epoch, c.members[i].link.in_session)
+            if them.epoch < l.0 || (them.epoch == l.0 && session < l.1) { return }
+            if them.epoch != l.0 || session != l.1 {
+                c.members[i].link.in_epoch = them.epoch
+                c.members[i].link.in_session = session
+                c.members[i].link.in_next = 1u64
+                c.members[i].link.in_told = 0u64
+                c.members[i].link.early.clear()
+            }
+            // What cannot be read has not come, and is sent again.
+            try {
+                let r = bind.reader(some.view_of())?
+                for k in 0u64..count {
+                    let to: u64 = bind.Pack.unpack(some.view_of(), mut r)?
+                    let bytes: Vec<u8> = bind.Pack.unpack(some.view_of(), mut r)?
+                    take_one(mut c, i, first + k, to, move bytes)
+                }
+            } catch { _ => () }
+            // One that came again was sent for want of a confirmation.
+            let upto = c.members[i].link.in_next - 1u64
+            if hurry || first <= c.members[i].link.in_told || upto >= c.members[i].link.in_told + GOT_EVERY { confirm(mut c, i) }
+        }
+        .Got { session, upto } => {
+            if session != c.members[i].link.session { return }
+            let moved = false
+            while c.members[i].link.waiting.front() is .Some(p) && p.seq <= upto {
+                let _ = c.members[i].link.waiting.pop_front()
+                if c.members[i].link.flying > 0u64 { c.members[i].link.flying -= 1u64 }
+                moved = true
+            }
+            if moved { c.members[i].link.tries = 0u64; c.members[i].link.sent_at = now }
+        }
+    }
+}
+
+/// Moves time on: probes, suspicions and resends. Call it every ten milliseconds or so.
+pub fn cluster_tick(mut c: Cluster, now: u64) {
+    if c.probe is .Some(p) {
+        let (node, seq, at, asked) = (p.node, p.seq, p.at, p.asked)
+        if now - at >= PROBE_EVERY {
+            c.probe = .None
+            if index_of(c, node) is .Some(i) && c.members[i].is.health == .Alive {
+                let r = c.members[i].is
+                r.health = .Suspect
+                hear(mut c, now, r)
+            }
+        } else if !asked && now - at >= PING_WAIT {
+            c.probe = .Some(Probe { node, seq, at, asked: true })
+            let n = c.members.len()
+            let from = dice(mut c, n)
+            let left = 3u64
+            for k in 0u64..n {
+                let m = c.members[(from + k) % n].is
+                if left == 0u64 { break }
+                if m.node != node && m.health == .Alive { left -= 1u64; post_frame(mut c, m.node, .PingFor { seq, target: node }) }
+            }
+        }
+    }
+    if c.probe is .None && now >= c.next_probe && c.members.len() > 0u64 {
+        c.next_probe = now + PROBE_EVERY
+        c.turn += 1u64
+        // One turn in four tries the dead: after a split, that is how the halves find each other.
+        let want_dead = c.turn % 4u64 == 0u64
+        // In turn, not at random, so that no silence goes unnoticed for more than a round.
+        let n = c.members.len()
+        let from = if want_dead { dice(mut c, n) } else { c.round }
+        for k in 0u64..n {
+            let m = c.members[(from + k) % n].is
+            if (m.health == .Dead) != want_dead { continue }
+            c.seq += 1u64
+            let seq = c.seq
+            if !want_dead { c.round = (from + k + 1u64) % n }
+            if !want_dead { c.probe = .Some(Probe { node: m.node, seq, at: now, asked: false }) }
+            post_frame(mut c, m.node, .Ping { seq })
+            break
+        }
+    }
+    if now >= c.next_greet {
+        c.next_greet = now + GREET_EVERY
+        for k in 0u64..c.seeds.len() {
+            let node = c.seeds[k]
+            if index_of(c, node) is .Some(_) { continue }
+            c.seq += 1u64
+            let seq = c.seq
+            post_frame(mut c, node, .Ping { seq })
+        }
+    }
+    for i in 0u64..c.members.len() {
+        let is = c.members[i].is
+        if is.health == .Suspect && now - c.members[i].since >= SUSPECT_FOR {
+            let r = is
+            r.health = .Dead
+            hear(mut c, now, r)
+        }
+        if c.members[i].link.in_next > c.members[i].link.in_told + 1u64 { confirm(mut c, i) }
+        let l = (c.members[i].link.flying, c.members[i].link.sent_at, c.members[i].link.tries)
+        if l.0 > 0u64 && now - l.1 >= RESEND_AFTER * std.num.min(l.2 + 1u64, 8u64) {
+            c.members[i].link.tries = l.2 + 1u64
+            c.members[i].link.flying = 0u64
+        }
+    }
+    c.relays.retain { r => now - r.at < PROBE_EVERY * 2u64 }
+}
+
+pub fn frame_bytes(f: Frame) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(f, mut out.items)
+    out
+}
+
+pub fn frame_read(bytes: [u8]) -> Option<Frame> {
+    try {
+        let r = bind.reader(bytes)?
+        let f: Frame = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        .Some(move f)
+    } catch { _ => .None }
+}

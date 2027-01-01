@@ -1,0 +1,26 @@
+/// What `history/past.blood` and `history/change.blood` are written with: from one release's bytes to another's.
+namespace cells
+
+/// The kind of actor that `bytes` belong to and the number of the message, 0 for a state.
+pub fn parted(bytes: [u8]) -> Option<(u64, u64)> {
+    try { let r = bind.reader(bytes)?; let kind: u64 = bind.Pack.unpack(bytes, mut r)?; let say: u64 = bind.Pack.unpack(bytes, mut r)?; .Some((kind, say)) } catch { _ => .None }
+}
+
+/// A packed state after `step`.
+pub fn stepped<A: bind.Pack + std.Storable, B: bind.Pack>(bytes: [u8], step: |move A| -> B) -> Option<Vec<u8>> {
+    try {
+        let r = bind.reader(bytes)?
+        let out: Vec<u8> = []
+        let kind: u64 = bind.Pack.unpack(bytes, mut r)?
+        let say: u64 = bind.Pack.unpack(bytes, mut r)?
+        bind.Pack.pack(kind, mut out.items)
+        bind.Pack.pack(say, mut out.items)
+        let was: A = bind.Pack.unpack(bytes, mut r)?
+        bind.Pack.pack(step(move was), mut out.items)
+        .Some(move out)
+    } catch { _ => .None }
+}
+
+pub fn each<A, B>(move all: Vec<A>, step: |move A| -> B) -> Vec<B> { let out: Vec<B> = Vec.with_capacity<B>(all.len()); for a in move all { out.push(step(move a)) }; out }
+pub fn maybe<A, B>(move a: Option<A>, step: |move A| -> B) -> Option<B> { match move a { .Some(x) => .Some(step(move x)), .None => .None } }
+pub fn values<K: std.Hash + std.Eq + std.Clone, A: std.Clone, B>(move all: std.Map<K, A>, step: |move A| -> B) -> std.Map<K, B> { let out: std.Map<K, B> = std.Map.new<K, B>(); let rows = all.into_entries(); for (k, a) in move rows { let _ = out.insert(move k, step(move a)) }; out }

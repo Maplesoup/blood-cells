@@ -1,0 +1,8 @@
+# What setup.sh fetches, and what is built.
+/std/
+/apps/graft/
+/pkg/cells_graft/
+/pkg/graft/
+/pkg/graft_signed/
+/releases/
+/.graft/

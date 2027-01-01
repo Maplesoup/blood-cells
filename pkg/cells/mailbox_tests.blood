@@ -1,0 +1,90 @@
+namespace cells
+
+test "a mailbox wakes once, keeps order through ring and spill, and goes idle" {
+    let m = Mailbox.new<u64, u64>(7u64)
+    assert Mailbox.send<u64, u64>(m, 0u64, 0u64) is .Wake
+    for i in 1u64..40u64 { assert Mailbox.send<u64, u64>(m, i, 0u64) is .Sent }
+    assert !Mailbox.idle<u64, u64>(m)
+    for i in 0u64..20u64 { assert Mailbox.take<u64, u64>(m) == .Some(i) }
+    for i in 40u64..60u64 { assert Mailbox.send<u64, u64>(m, i, 0u64) is .Sent }
+    Mailbox.put_back<u64, u64>(m, 99u64)
+    assert Mailbox.take<u64, u64>(m) == .Some(99u64)
+    for i in 20u64..60u64 { assert Mailbox.take<u64, u64>(m) == .Some(i) }
+    assert Mailbox.take<u64, u64>(m) is .None
+    assert Mailbox.idle<u64, u64>(m)
+    assert Mailbox.send<u64, u64>(m, 1u64, 0u64) is .Wake
+    assert Mailbox.swap_own<u64, u64>(m, 8u64) == 7u64 && Mailbox.swap_own<u64, u64>(m, 8u64) == 8u64
+    assert Mailbox.stop<u64, u64>(m) == 1u64
+    assert Mailbox.send<u64, u64>(m, 5u64, 0u64) is .Refused { item } && item == 5u64
+    Mailbox.release<u64, u64>(move m)
+}
+
+test "a bounded mailbox refuses past its cap, inline and spilled" {
+    for cap in [2u64, 9u64] {
+        let m = Mailbox.new<u64, u64>(0u64)
+        let taken = 0u64
+        for i in 0u64..20u64 { if !(Mailbox.send<u64, u64>(m, i, cap) is .Refused(_)) { taken += 1u64 } }
+        assert taken == cap
+        assert Mailbox.stop<u64, u64>(m) == cap
+        Mailbox.release<u64, u64>(move m)
+    }
+}
+
+priv struct Seen { next: [u64; 4], got: u64, bad: u64, runs: u64 }
+
+priv fn with_seen(m: Mailbox<(u64, u64), Seen>, f: |mut Seen| -> ()) {
+    let s = Mailbox.swap_own<(u64, u64), Seen>(m, Seen { next: [0u64; 4], got: 0u64, bad: 0u64, runs: 0u64 })
+    f(mut s)
+    let _ = Mailbox.swap_own<(u64, u64), Seen>(m, move s)
+}
+
+/// Whoever is told `Wake` owns the mailbox and empties it until it goes idle, as an actor's worker does.
+priv fn mailbox_drain(m: Mailbox<(u64, u64), Seen>, live: std.sync.Atomic<u64>) {
+    if live.fetch_add(1u64, std.sync.Ordering.SeqCst) != 0u64 { with_seen(m) { mut s => s.bad += 1u64 } }
+    with_seen(m) { mut s => s.runs += 1u64 }
+    loop {
+        if Mailbox.take<(u64, u64), Seen>(m) is .Some(x) {
+            with_seen(m) { mut s =>
+                if s.next[x.0] != x.1 { s.bad += 1u64 }
+                s.next[x.0] = x.1 + 1u64
+                s.got += 1u64
+            }
+            continue
+        }
+        // Lowered first: once idle, the next owner may already be running.
+        let _ = live.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+        if Mailbox.idle<(u64, u64), Seen>(m) { break }
+        let _ = live.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+}
+
+priv fn mailbox_sender(m: Mailbox<(u64, u64), Seen>, live: std.sync.Atomic<u64>, who: u64, n: u64, seed: u64) {
+    let x = (seed + who + 1u64) * 0x9E37_79B9u64
+    for i in 0u64..n {
+        if Mailbox.send<(u64, u64), Seen>(m, (who, i), 0u64) is .Wake { mailbox_drain(m, live) }
+        x = x ^ (x << 13u64)
+        x = x ^ (x >> 7u64)
+        x = x ^ (x << 17u64)
+        for _ in 0u64..(x >> 11u64) % 40u64 { std.sync.fence(std.sync.Ordering.SeqCst) }
+    }
+}
+
+test "four senders lose, repeat and reorder nothing, with one owner at a time" (seed: u64) {
+    let m = Mailbox.new<(u64, u64), Seen>(Seen { next: [0u64; 4], got: 0u64, bad: 0u64, runs: 0u64 })
+    let live = std.sync.Atomic.new<u64>(0u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { mailbox_sender(m, live, 0u64, 3000u64, seed) }
+            let b = fork { mailbox_sender(m, live, 1u64, 3000u64, seed) }
+            let c = fork { mailbox_sender(m, live, 2u64, 3000u64, seed) }
+            mailbox_sender(m, live, 3u64, 3000u64, seed)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+    }
+    let s = Mailbox.swap_own<(u64, u64), Seen>(m, Seen { next: [0u64; 4], got: 0u64, bad: 0u64, runs: 0u64 })
+    let (got, bad) = (s.got, s.bad)
+    assert got == 12000u64 && bad == 0u64
+    Mailbox.release<(u64, u64), Seen>(move m)
+}

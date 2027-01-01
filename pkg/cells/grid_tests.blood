@@ -1,0 +1,331 @@
+/// Placement on the simulated network of `cluster_tests.blood`: up to four nodes of one machine, and one of another, that join, crash and are
+/// cut apart while messages for a hundred actors arrive everywhere. Every message carries its own number.
+namespace cells
+
+struct Sky { lose: u64, slow: u64 }
+
+/// Work an actor has been given and will have done at `at`.
+struct Chore5 { at: u64, shard: u64, key: u64, id: u64 }
+
+/// What runs the actors of one node, slowly. An actor's state is how many messages it has handled.
+struct Shop {
+    open: Vec<bool>
+    closing: Vec<bool>
+    /// Which opening of the shard this is.
+    gen: Vec<u64>
+    actors: std.Map<u64, u64> = std.Map.new()
+    jobs: Vec<Chore5> = []
+    gens: u64 = 0u64
+    /// Things that must not happen.
+    bad: u64 = 0u64
+}
+
+fn shop_new() -> Shop { Shop { open: [false for _ in 0u64..SHARDS], closing: [false for _ in 0u64..SHARDS], gen: [0u64 for _ in 0u64..SHARDS] } }
+
+fn kept_of(count: u64) -> Kept { let b: Vec<u8> = []; b.push_u64_le(count); Kept { version: count, what: 0u64, state: move b } }
+
+struct GridWorld {
+    nodes: Vec<Grid>
+    shops: Vec<Shop>
+    up: Vec<bool>
+    epoch: Vec<u64>
+    side: Vec<u64>
+    air: Vec<Flight> = []
+    /// How often each message was handled, by its number.
+    times: Vec<u64> = []
+    per_key: std.Map<u64, u64> = std.Map.new()
+    /// The holding that last handled something in each shard, and every one before it.
+    holder: std.Map<u64, (u64, u64, u64)> = std.Map.new()
+    past: std.Set<(u64, u64, u64, u64)> = std.Set.new()
+    /// Messages handled by a holding that had already been replaced.
+    ghosts: u64 = 0u64
+    rng: u64
+    now: u64 = 0u64
+}
+
+const KEYS: u64 = 100u64
+
+fn roll5(mut w: GridWorld, n: u64) -> u64 {
+    w.rng = w.rng ^ (w.rng << 13u64)
+    w.rng = w.rng ^ (w.rng >> 7u64)
+    w.rng = w.rng ^ (w.rng << 17u64)
+    (w.rng >> 11u64) % n
+}
+
+fn boot(mut w: GridWorld, i: u64) {
+    w.up[i] = true
+    w.epoch[i] += 1u64
+    let seed = roll5(mut w, 1_000_000u64)
+    let net = cluster_new(i + 1u64, w.epoch[i], 0u64, 7u64, seed)
+    // The first node starts the cluster, the rest join it through any that is up.
+    let alone = w.epoch[i] == 1u64 && i == 0u64
+    if !alone { for k in 0u64..N { if k != i && w.epoch[k] > 0u64 { greet(mut net, k + 1u64) } } }
+    w.nodes[i] = grid_new(move net)
+    w.shops[i] = shop_new()
+}
+
+fn grid_world(seed: u64, start: u64) -> GridWorld {
+    let w = GridWorld { nodes: [], shops: [], up: [], epoch: [], side: [], rng: (seed + 1u64) * 0x9E37_79B9u64 }
+    for i in 0u64..N {
+        w.nodes.push(grid_new(cluster_new(i + 1u64, 0u64, 0u64, 7u64, 1u64)))
+        w.shops.push(shop_new())
+        w.up.push(false)
+        w.epoch.push(0u64)
+        w.side.push(0u64)
+    }
+    for i in 0u64..start { boot(mut w, i) }
+    w
+}
+
+fn carry(mut w: GridWorld, i: u64, sky: Sky) {
+    let out = sail(mut w.nodes[i].net, w.now)
+    for (node, f) in move out {
+        let to = node - 1u64
+        if to >= N || w.side[i] != w.side[to] || roll5(mut w, 1000u64) < sky.lose { continue }
+        let at = w.now + 1u64 + roll5(mut w, sky.slow)
+        w.air.push(Flight { at, to, bytes: frame_bytes(f) })
+    }
+}
+
+/// Does what the grid of node `i` has asked, and the work that is due.
+fn work_off(mut w: GridWorld, i: u64) {
+    let tasks = std.mem.take(mut w.nodes[i].tasks)
+    for t in move tasks {
+        match move t {
+            .Open { shard, actors } => {
+                if w.shops[i].open[shard] || w.shops[i].closing[shard] { w.shops[i].bad += 1u64 }
+                w.shops[i].open[shard] = true
+                w.shops[i].gens += 1u64
+                w.shops[i].gen[shard] = w.shops[i].gens
+                for (key, k) in move actors { let _ = w.shops[i].actors.insert(key, std.bytes.load_u64_le(k.state.view_of(), 0u64)) }
+            }
+            .Deliver { shard, key, body } => {
+                if !w.shops[i].open[shard] { w.shops[i].bad += 1u64 }
+                let at = w.now + roll5(mut w, 80u64)
+                w.shops[i].jobs.push(Chore5 { at, shard, key, id: std.bytes.load_u64_le(body.view_of(), 0u64) })
+            }
+            .Close { shard } => { w.shops[i].open[shard] = false; w.shops[i].closing[shard] = true }
+        }
+    }
+    let jobs = std.mem.take(mut w.shops[i].jobs)
+    for d in jobs {
+        if d.at > w.now { w.shops[i].jobs.push(Chore5 { at: d.at, shard: d.shard, key: d.key, id: d.id }); continue }
+        let n = (w.shops[i].actors.get(d.key) ?? 0u64) + 1u64
+        let _ = w.shops[i].actors.insert(d.key, n)
+        w.times[d.id] += 1u64
+        let had = w.per_key.get(d.key) ?? 0u64
+        let _ = w.per_key.insert(d.key, had + 1u64)
+        let by = (i, w.epoch[i], w.shops[i].gen[d.shard])
+        let was = w.holder.get(d.shard) ?? by
+        if was != by { let _ = w.past.insert((d.shard, was.0, was.1, was.2)) }
+        let _ = w.holder.insert(d.shard, by)
+        if w.past.contains((d.shard, by.0, by.1, by.2)) { w.ghosts += 1u64 }
+    }
+    for s in 0u64..SHARDS {
+        if !w.shops[i].closing[s] { continue }
+        let busy = false
+        for d in w.shops[i].jobs { if d.shard == s { busy = true } }
+        if busy { continue }
+        w.shops[i].closing[s] = false
+        let actors: Vec<(u64, Kept)> = []
+        for (key, n) in w.shops[i].actors.entries() { if shard_of(key) == s { actors.push((key, kept_of(n))); let _ = w.shops[i].actors.remove(key) } }
+        drained(mut w.nodes[i], s, move actors)
+    }
+}
+
+fn run_for(mut w: GridWorld, ms: u64, sky: Sky, talk: bool) {
+    let end = w.now + ms
+    while w.now < end {
+        w.now += 5u64
+        let air = std.mem.take(mut w.air)
+        for f in move air {
+            if f.at > w.now { w.air.push(move f); continue }
+            if !w.up[f.to] { continue }
+            if frame_read(f.bytes.view_of()) is .Some(g) { grid_frame(mut w.nodes[f.to], w.now, g); work_off(mut w, f.to); carry(mut w, f.to, sky) }
+        }
+        for i in 0u64..PLACES {
+            if !w.up[i] { continue }
+            grid_tick(mut w.nodes[i], w.now)
+            if talk && w.nodes[i].ready_at != 0u64 && w.now >= w.nodes[i].ready_at && roll5(mut w, 3u64) == 0u64 {
+                let key = roll5(mut w, KEYS)
+                let id = w.times.len()
+                w.times.push(0u64)
+                let body: Vec<u8> = []
+                body.push_u64_le(id)
+                cast(mut w.nodes[i], w.now, key, move body)
+            }
+            work_off(mut w, i)
+            carry(mut w, i, sky)
+        }
+    }
+}
+
+/// What is wrong with where the shards are, or nothing: each is held once, by the node every view ranks first.
+fn misplaced(w: GridWorld) -> str {
+    for s in 0u64..SHARDS {
+        let held = 0u64
+        for i in 0u64..PLACES {
+            if !w.up[i] { continue }
+            let h = w.nodes[i].shards[s].hold
+            if h == .Claim {
+                let on = 0u64
+                for x in w.nodes[i].shards[s].wait { on = on * 10u64 + x }
+                let v = ""
+                for k in 0u64..PLACES {
+                    if !w.up[k] { continue }
+                    let o = home(w.nodes[k], 1u64)
+                    let a = 0u64
+                    for x in w.nodes[k].shards[s].asks { a = a * 10u64 + x }
+                    v.push(" [n${k + 1u64}: owner n$o, asks $a]")
+                }
+                return "shard $s is still claimed by n${i + 1u64}, asked=${w.nodes[i].shards[s].asked} waits for $on$v"
+            }
+            if h == .Closing { return "shard $s is still closing" }
+            if h != .Held { continue }
+            held += 1u64
+            let own = home(w.nodes[i], 1u64)
+            if own != i + 1u64 { return "shard $s is held by n${i + 1u64}, not n$own" }
+            if w.nodes[i].shards[s].queue.len() > 0u64 { return "messages wait in shard $s" }
+        }
+        if held != 1u64 { return "shard $s is held $held times" }
+    }
+    ""
+}
+
+/// The state of `key` where it is held.
+fn count_at(w: GridWorld, key: u64) -> u64 {
+    let s = shard_of(key)
+    for i in 0u64..PLACES { if w.up[i] && w.nodes[i].shards[s].hold == .Held { return w.shops[i].actors.get(key) ?? 0u64 } }
+    0u64
+}
+
+fn sum_lost(w: GridWorld) -> u64 { let n = 0u64; for i in 0u64..PLACES { n += w.nodes[i].lost }; n }
+fn sum_clashes(w: GridWorld) -> u64 { let n = 0u64; for i in 0u64..PLACES { n += w.nodes[i].clashes }; n }
+fn broken(w: GridWorld) -> u64 { let n = 0u64; for i in 0u64..PLACES { n += w.shops[i].bad }; n }
+fn twice(w: GridWorld) -> u64 { let n = 0u64; for t in w.times { if t > 1u64 { n += 1u64 } }; n }
+
+test "growing from one node to four moves actors and loses nothing" (seed: u64) {
+    let w = grid_world(seed, 1u64)
+    let sky = Sky { lose: 30u64, slow: 20u64 }
+    run_for(mut w, 1000u64, sky, true)
+    for i in 1u64..PLACES { boot(mut w, i); let ms = 300u64 + roll5(mut w, 1500u64); run_for(mut w, ms, sky, true) }
+    run_for(mut w, 8000u64, sky, false)
+    let why = misplaced(w)
+    assert why == "" && broken(w) == 0u64
+    let _ = dbg("lost ${sum_lost(w)} clashes ${sum_clashes(w)} ghosts ${w.ghosts}")
+    assert sum_lost(w) == 0u64 && sum_clashes(w) == 0u64 && w.ghosts == 0u64
+    let missed = 0u64
+    for t in w.times { if t != 1u64 { missed += 1u64 } }
+    assert w.times.len() > 200u64 && missed == 0u64
+    for key in 0u64..KEYS { assert count_at(w, key) == (w.per_key.get(key) ?? 0u64) }
+    // The latest has it all.
+    for s in 0u64..SHARDS { assert w.nodes[PLACES - 1u64].shards[s].hold == .Held }
+}
+
+test "through crashes, returns and splits every shard ends with one holder, and nothing runs twice" (seed: u64) {
+    let w = grid_world(seed, 4u64)
+    let rough = Sky { lose: 60u64, slow: 30u64 }
+    run_for(mut w, 2000u64, rough, true)
+    stir(mut w, rough, true)
+    let why = misplaced(w)
+    assert why == "" && broken(w) == 0u64
+    assert twice(w) == 0u64
+}
+
+test "a node that dies takes no message with it that was not on its way" (seed: u64) {
+    let w = grid_world(seed, 4u64)
+    let sky = Sky { lose: 10u64, slow: 10u64 }
+    run_for(mut w, 5000u64, sky, false)
+    let gone = 1u64 + roll5(mut w, PLACES - 1u64)
+    for i in 0u64..10_000u64 {
+        w.times.push(0u64)
+        let body: Vec<u8> = []
+        body.push_u64_le(w.times.len() - 1u64)
+        cast(mut w.nodes[0], w.now, i % KEYS, move body)
+    }
+    w.up[gone] = false
+    run_for(mut w, 40_000u64, sky, false)
+    let missed = 0u64
+    for t in w.times { if t == 0u64 { missed += 1u64 } }
+    assert misplaced(w) == "" && broken(w) == 0u64 && twice(w) == 0u64
+    assert missed == sum_lost(w) && missed <= WINDOW
+}
+
+/// Eight blows of all kinds, then peace.
+fn stir(mut w: GridWorld, sky: Sky, crash: bool) {
+    for _ in 0u64..8u64 {
+        let what = roll5(mut w, 4u64)
+        if what == 0u64 { for i in 0u64..PLACES { w.side[i] = roll5(mut w, 2u64) } }
+        else if what == 1u64 { for i in 0u64..PLACES { w.side[i] = 0u64 } }
+        else if what == 2u64 && crash { let i = roll5(mut w, PLACES); w.up[i] = false }
+        else { for i in 0u64..PLACES { if !w.up[i] { boot(mut w, i) } } }
+        let ms = 300u64 + roll5(mut w, 6000u64)
+        run_for(mut w, ms, sky, true)
+    }
+    for i in 0u64..PLACES { w.side[i] = 0u64; if !w.up[i] { boot(mut w, i) } }
+    run_for(mut w, 40_000u64, Sky { lose: 5u64, slow: 10u64 }, false)
+}
+
+test "a node that leaves gives everything away, loses nothing, and may be gone for good" (seed: u64) {
+    let w = grid_world(seed, 3u64)
+    let sky = Sky { lose: 30u64, slow: 20u64 }
+    run_for(mut w, 4000u64, sky, true)
+    grid_away(mut w.nodes[1], true)
+    run_for(mut w, 3000u64, sky, true)
+    run_for(mut w, 4000u64, sky, false)
+    for s in 0u64..SHARDS { assert w.nodes[1].shards[s].hold == .None && w.nodes[1].shards[s].queue.len() == 0u64 }
+    assert misplaced(w) == "" && broken(w) == 0u64
+    cluster_bye(mut w.nodes[1].net)
+    run_for(mut w, 500u64, sky, false)
+    w.up[1u64] = false
+    // Nobody waits to hear from it: a claim made now is settled at once.
+    grid_away(mut w.nodes[2], true)
+    run_for(mut w, 900u64, sky, false)
+    for s in 0u64..SHARDS { assert w.nodes[0].shards[s].hold == .Held }
+    run_for(mut w, 4000u64, sky, false)
+    let missed = 0u64
+    for t in w.times { if t != 1u64 { missed += 1u64 } }
+    assert sum_lost(w) == 0u64 && sum_clashes(w) == 0u64 && w.ghosts == 0u64 && missed == 0u64
+    for key in 0u64..KEYS { assert count_at(w, key) == (w.per_key.get(key) ?? 0u64) }
+}
+
+test "three nodes that start at once never hold one group twice" (seed: u64) {
+    let w = grid_world(seed, 3u64)
+    run_for(mut w, 4000u64, Sky { lose: 30u64, slow: 20u64 }, true)
+    assert sum_clashes(w) == 0u64
+}
+
+test "an actor is on its machine and nowhere else, and gone with it" (seed: u64) {
+    let w = grid_world(seed, 1u64)
+    let sky = Sky { lose: 30u64, slow: 20u64 }
+    // The fifth is the first of machine 2.
+    boot(mut w, 4u64)
+    let there = (2u64 << NAME_BITS) | 5u64
+    let here = (1u64 << NAME_BITS) | 5u64
+
+    // One that it has not heard of yet is waited for.
+    post(mut w, there)
+    both_run(mut w, 3000u64, sky)
+    for _ in 0u64..5u64 { post(mut w, there); post(mut w, here) }
+    both_run(mut w, 3000u64, sky)
+    assert (w.shops[4u64].actors.get(there) ?? 0u64) == 6u64 && !w.shops[0u64].actors.contains(there) && (w.shops[0u64].actors.get(here) ?? 0u64) == 5u64
+    w.up[4u64] = false
+    both_run(mut w, 20_000u64, sky)
+    post(mut w, there)
+    both_run(mut w, 1000u64, sky)
+    assert w.nodes[0u64].nobody.len() == 1u64 && broken(w) == 0u64
+    for s in 0u64..SHARDS { assert w.nodes[0u64].shards[s].hold == .Held }
+}
+fn both_run(mut w: GridWorld, ms: u64, sky: Sky) {
+    let end = w.now + ms
+    while w.now < end {
+        w.now += 5u64
+        let air = std.mem.take(mut w.air)
+        for f in move air {
+            if f.at > w.now { w.air.push(move f); continue }
+            if w.up[f.to] { if frame_read(f.bytes.view_of()) is .Some(g) { grid_frame(mut w.nodes[f.to], w.now, g); work_off(mut w, f.to); carry(mut w, f.to, sky) } }
+        }
+        for i in [0u64, 4u64] { if w.up[i] { grid_tick(mut w.nodes[i], w.now); work_off(mut w, i); carry(mut w, i, sky) } }
+    }
+}
+fn post(mut w: GridWorld, key: u64) { w.times.push(0u64); let b: Vec<u8> = []; b.push_u64_le(w.times.len() - 1u64); cast(mut w.nodes[0u64], w.now, key, move b) }
