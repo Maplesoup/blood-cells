@@ -77,15 +77,6 @@ test "a crashing pool of any type handles every message once" (seed: u64) {
     provide { std.sys.Clock.Live, Room.Plain } { pool_drop(move p) }
 }
 
-/// Carries letters that found no open door to the pool that has the shard, as nodes do.
-fn ferry(from: Pool<Count.Msg>, to: Pool<Count.Msg>) -> u64 {
-    let n = 0u64
-    let batch: Vec<Mail<Count.Msg>> = Vec.new()
-    let _ = std.sync.Channel.drain(from.away, mut batch)
-    for m in move batch { let Mail { key, msg } = move m; tell(to, key, move msg); n += 1u64 }
-    n
-}
-
 test "shards move between two busy pools and nothing is lost or doubled" (seed: u64) {
     let limits = Limits { retry: 1_000_000u64, max: 1_000_000_000u64, batch: 5u64 }
     let a: Pool<Count.Msg> = provide { std.sys.Clock.Live, Room.Plain } { pool_new<Count.Msg>(400u64, 2u64, limits) }

@@ -5,7 +5,6 @@
 ///     let p = cells.pool_new<Tally, Note>(..)
 ///     let w = cells.wire_new(cells.NodeSpec { .. })
 ///     fork { cells.serve(p, w, udp, tcp)? }
-///     cells.tell(p, key, note)        // wherever `key` lives
 ///
 /// No thread waits for one connection. Whoever has something to send writes it himself, one guest after another
 /// watches everything that comes in ([[guest_loop]]), and what takes waiting on the way out is for [[dial_loop]].
@@ -154,7 +153,7 @@ priv fn letter_of<M: bind.Pack>(m: M, old: u64) -> Vec<u8> needs { Past } {
     bind.Pack.pack(old, mut both.items)
     bind.Pack.pack(me, mut both.items)
     bind.Pack.pack(before, mut both.items)
-    both.append_copy(bytes.view_of()[head..bytes.len()].to_vec())
+    both.push_bytes(bytes.view_of()[head..bytes.len()])
     both
 }
 priv fn letter_read<M: bind.Pack>(body: [u8]) -> Option<M> needs { Past } {
@@ -183,16 +182,16 @@ priv fn gone_with(c: Grid, node: u64) -> bool { let at = machine_of_node(node); 
 
 /// Whether this node still has work: groups it holds or has yet to pass on, and messages that wait for others.
 pub fn wire_empty(w: Wire) -> bool { w.core.with { mut c => let n = c.later.len(); for s in 0u64..SHARDS { if c.shards[s].hold != .None { n += 1u64 }; n += c.shards[s].queue.len() }; n == 0u64 } }
-/// Messages and actors that this node lost, and how often it put a message off until an older program had gone.
 /// Actors that this program could not read or write for the release before it.
 pub fn wire_stuck(w: Wire) -> u64 { w.core.with { mut c => c.stuck } }
-pub fn wire_lost(w: Wire) -> (u64, u64) { w.core.with { mut c => (c.lost, c.held) } }
+/// Messages and actors that this node lost.
+pub fn wire_lost(w: Wire) -> u64 { w.core.with { mut c => c.lost } }
 /// Tells the others that this node goes for good. Give it a moment before [[wire_stop]].
 pub fn wire_bye(w: Wire) { w.core.with { mut c => cluster_bye(mut c.net) } }
 /// Ends [[serve]].
 pub fn wire_stop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, w: Wire) {
     pool_halt(p)
-    std.sync.Channel.close(p.away); std.sync.Channel.close(p.backs); std.sync.Channel.close(p.calls_away)
+    std.sync.Channel.close(p.away)
     std.sync.Channel.close(w.guests); std.sync.Channel.close(w.bells)
     w.dialer.with { mut o => if o is .Some(b) { b.wake() } }
 }
@@ -301,7 +300,7 @@ priv fn flush_here<M: Protocol + std.Portable + std.Storable + std.Clone + bind.
             }
         }
     }
-    for s in 0u64..SHARDS { if c.shards[s].hold == .Closing { if move shard_empty(p, s) is .Some(all) { let old = oldest_release(c.net); drained(mut c, s, for_all(move all, old, mut c.stuck)) } } }
+    if c.closing > 0u64 { for s in 0u64..SHARDS { if c.shards[s].hold == .Closing { if move shard_empty(p, s) is .Some(all) { let old = oldest_release(c.net); drained(mut c, s, for_all(move all, old, mut c.stuck)) } } } }
     lanes
 }
 
@@ -357,17 +356,16 @@ priv fn carry_out<M: Protocol + std.Portable + std.Storable + std.Clone + bind.P
     // While a link is behind, those who may wait see to it.
     if jam(w) > FULL { hand_out(p, me); return }
     let batch = take_out(p, me)
-    send_off(w, udp, p, batch, take_backs(p, me))
+    send_off(w, udp, p, batch, take_backs(p, me), [])
 }
 
-/// Hands letters and answers for other nodes to the core, and writes what it makes of them. An answer goes to the
+/// Hands what is for other nodes to the core, and writes what it makes of that. An answer goes to the
 /// node that asked, wherever its actor may be by now. If that node has died nobody waits for it.
-priv fn send_off<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>, batch: Vec<Mail<M>>, backs: Vec<Given>) needs { Room, Past, std.sys.Net } {
+priv fn send_off<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>, batch: Vec<Mail<M>>, backs: Vec<Given>, calls: Vec<Call>) needs { Room, Past, std.sys.Net } {
     let old = read(w.oldest)
     let ready: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(batch.len())
-    for m in batch {
-        ready.push((m.key, letter_of(m.msg, old)))
-    }
+    for m in batch { ready.push((m.key, letter_of(m.msg, old))) }
+    for c in calls { let bytes: Vec<u8> = [CALL]; bind.Pack.pack(c, mut bytes.items); ready.push((called(c), move bytes)) }
     let answers: Vec<(u64, Vec<u8>)> = Vec.with_capacity<(u64, Vec<u8>)>(backs.len())
     for g in backs {
         let bytes: Vec<u8> = []
@@ -629,26 +627,18 @@ priv fn hang_up(w: Wire, s: u64, mut pen: Pen, mut q: std.sys.Poller, mut watche
     if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
 }
 
-/// Hands what the pool has for other nodes to the core: letters.
+/// Hands the core what the pool has for other nodes and no worker sees to.
 priv fn away_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Past, std.sys.Net, std.tasks.Tasks } {
     loop {
-        let batch: Vec<Mail<M>> = Vec.new()
-        batch.push(try { p.away.recv()? } catch { std.sync.ChannelClosed { .. } => return })
-        while batch.len() < 256u64 { if p.away.try_recv() is .Ok(m) { batch.push(move m) } else { break } }
+        let next: Option<Abroad<M>> = .Some(try { p.away.recv()? } catch { std.sync.ChannelClosed { .. } => return })
+        let (batch, backs, calls): (Vec<Mail<M>>, Vec<Given>, Vec<Call>) = (Vec.new(), Vec.new(), [])
+        for _ in 0u64..256u64 {
+            match move next { .Some(.Mail { mail }) => batch.push(move mail), .Some(.Back { given }) => backs.push(move given), .Some(.Call { c }) => calls.push(c), .None => break }
+            next = if p.away.try_recv() is .Ok(x) { .Some(move x) } else { .None }
+        }
         // Not faster than the links empty.
         while jam(w) > FULL { try { std.tasks.sleep(std.time.nanos(200_000))? } catch { std.tasks.Cancelled { .. } => return } }
-        send_off(w, udp, p, batch, [])
-    }
-}
-
-/// The same for answers that no worker could see to.
-priv fn back_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Past, std.sys.Net, std.tasks.Tasks } {
-    loop {
-        let batch: Vec<Given> = Vec.new()
-        batch.push(try { p.backs.recv()? } catch { std.sync.ChannelClosed { .. } => return })
-        while batch.len() < 256u64 { if p.backs.try_recv() is .Ok(m) { batch.push(move m) } else { break } }
-        while jam(w) > FULL { try { std.tasks.sleep(std.time.nanos(200_000))? } catch { std.tasks.Cancelled { .. } => return } }
-        send_off(w, udp, p, [], batch)
+        send_off(w, udp, p, batch, backs, calls)
     }
 }
 
@@ -657,18 +647,6 @@ priv const DESK_AT: u64 = 0xFFFF_FFFEu64
 
 priv const CALL: u8 = 1u8
 priv fn call_read(body: [u8]) -> Option<Call> { try { let b = body[1u64..body.len]; let at = bind.reader(b)?; .Some(bind.Pack.unpack(b, mut at)?) } catch { _ => .None } }
-
-/// Sends calls to the nodes they are for.
-priv fn call_loop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(w: Wire, udp: std.os.Fd, p: Pool<M>) needs { Room, Past, std.sys.Net } {
-    loop {
-        let c = try { p.calls_away.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        let to = called(c)
-        let bytes: Vec<u8> = [CALL]
-        bind.Pack.pack(c, mut bytes.items)
-        let lanes = w.core.with { mut g => cast(mut g, Room.now() / 1_000_000u64, to, bytes.clone()); flush(w, mut g, udp, p) }
-        write_out(w, lanes)
-    }
-}
 
 priv const FULL: u64 = 16_384u64
 /// The most that waits on any one link.
@@ -698,8 +676,6 @@ pub fn serve<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(
         ts.push(fork { pool_run_with(p) { me => carry_out(w, udp, p, me) } })
         ts.push(fork { tick_loop(w, udp, p) })
         ts.push(fork { away_loop(w, udp, p) })
-        ts.push(fork { back_loop(w, udp, p) })
-        ts.push(fork { call_loop(w, udp, p) })
         for g in 0u64..GUESTS { ts.push(fork { guest_loop(w, g, queue, udp, tcp, p) }) }
         dial_loop(w, mut go, udp, p)
         for t in move ts { std.tasks.Task.join_ok(move t) }

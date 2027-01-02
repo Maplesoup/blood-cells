@@ -201,7 +201,7 @@ test "through crashes and moves every tree comes to rest whole" (seed: u64) {
                     if place[k] == 2 { if move shard_empty(a, k) is .Some(all) { shard_open(b, k, all); place[k] = 1; moves += 1 } }
                     else if place[k] == 3 { if move shard_empty(b, k) is .Some(all) { shard_open(a, k, all); place[k] = 0; moves += 1 } }
                 }
-                let n = ferry_wood(a, b) + ferry_wood(b, a)
+                let n = ferry(a, b) + ferry(b, a)
                 calm = if n == 0 && round > 600 && place.all({ k => k < 2 }) && pool_quiet(a) && pool_quiet(b) { calm + 1 } else { 0 }
                 nap(20_000)
             }
@@ -222,11 +222,4 @@ fn shake(p: Pool<Wood>, top: Id<Trunk>, x: u64) needs { Room } {
     if (x >> 9) % 3 == 0 { pool_send(p, mid, Ones.msg_poke()); return }
     let kids = kids_in(pool_ask(p, mid, Ones.msg_kids(), std.time.millis(3)))
     for k in kids { for _ in 0u64..4u64 { pool_send(p, k, Leaves.msg_add()) } }
-}
-fn ferry_wood(from: Pool<Wood>, to: Pool<Wood>) -> u64 {
-    let n: u64 = 0
-    while move from.away.try_recv() is .Ok(m) { let Mail { key, msg } = move m; tell(to, key, move msg); n += 1 }
-    while move from.backs.try_recv() is .Ok(g) { let Given { to: q, answer } = move g; let none = NOBODY; answer_here(to, q.ticket, move answer, mut none, false); n += 1 }
-    while from.calls_away.try_recv() is .Ok(c) { call(to, c); n += 1 }
-    n
 }

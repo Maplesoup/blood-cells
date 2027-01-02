@@ -57,7 +57,7 @@ pub fn call<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p
         if i != NOBODY { if c is .Watch { by, .. } { p.slots[i].book.with { mut b => if !b.watchers.contains(by) { b.watchers.push(by) } } } }
         (i, d.open)
     }
-    if here == NOBODY && (!open || elsewhere(p, key) != 0u64) { let _ = p.calls_away.try_send(c); return }
+    if here == NOBODY && (!open || elsewhere(p, key) != 0u64) { let _ = p.away.try_send(.Call { c }); return }
     match c {
         .Stop { .. } => order(p, outside(p), key, STOP)
         .Watch { by, .. } => if here == NOBODY { call(p, .Gone { key: by, who: key }) }

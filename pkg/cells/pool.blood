@@ -42,6 +42,8 @@ pub fn group_told<M: Protocol>(move g: Group<M>) -> (u64, M) {
     (key, Protocol.answered(move msg, move a))
 }
 @derive(bind.Pack) pub struct Given { to: Asker, answer: Answer }
+/// What is for other nodes and was left for [[away_loop]].
+pub enum Abroad<M> { Mail { mail: Mail<M> }, Back { given: Given }, Call { c: Call } }
 
 /// What a handler leaves to be done once it has finished: messages up to the first thing it asked, `step` for that, and in
 /// `steps` all that comes after. `jobs` are those asked for, in order. The first two messages and `step` need no heap block.
@@ -200,7 +202,7 @@ pub struct Pool<M> {
     /// for as long as the gate has not changed.
     known: Vec<std.sync.Atomic<u64>>
     /// Messages for actors not here, for the node to carry.
-    away: std.sync.Channel<Mail<M>>
+    away: std.sync.Channel<Abroad<M>>
     /// The same from each worker, which sees to them itself when it has nothing else to do, or to many of them at
     /// once. `left[me]` counts them.
     outs: Vec<std.sync.Mutex<Vec<Mail<M>>>>
@@ -226,10 +228,8 @@ pub struct Pool<M> {
     free_halls: std.sync.Channel<u64>
     /// Answers for other nodes, from each worker and from others. `node` is this one, 0 while alone.
     outs_back: Vec<std.sync.Mutex<Vec<Given>>>
-    backs: std.sync.Channel<Given>
     node: std.sync.Atomic<u64>
     /// What is wanted of actors on other machines: see tree.blood.
-    calls_away: std.sync.Channel<Call>
     /// Asks and waits not over yet.
     pending: std.sync.Atomic<u64>
     /// One lane per worker, one per spare, one for sends from outside.
@@ -301,9 +301,8 @@ pub fn pool_new<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pac
         base, slots: move slots, free: std.sync.Mutex.new([room - 1u64 - i for i in 0u64..room]), doors: move doors, busy: atomics(SHARDS)
         gates: atomics(SHARDS), known: atomics((workers + SPARES) * KNOWN * 3u64)
         away: std.sync.Channel.new(0u64), outs: move outs, left: atomics((workers + SPARES + 1u64 + GUESTS) * STEP), tokens: atomics(GUESTS)
-        calls_away: std.sync.Channel.new(0u64)
         open: move open, groups: move groups, dues: std.sync.Mutex.new(std.BinaryHeap.new<Due>()), desk_at: std.sync.Atomic.new(std.u64.MAX), desk: std.sync.Channel.new(0u64), jobs: std.sync.Channel.new(0u64), waits: [std.sync.Channel.new(0u64) for _ in 0u64..APARTS], apart: atomics(APARTS)
-        halls: move halls, free_halls: move free_halls, outs_back: move outs_back, backs: std.sync.Channel.new(0u64), node: std.sync.Atomic.new(0u64), tickets: std.sync.Atomic.new(0u64), far: std.sync.Atomic.new(0u64), pending: std.sync.Atomic.new(0u64)
+        halls: move halls, free_halls: move free_halls, outs_back: move outs_back, node: std.sync.Atomic.new(0u64), tickets: std.sync.Atomic.new(0u64), far: std.sync.Atomic.new(0u64), pending: std.sync.Atomic.new(0u64)
         lanes: move lanes, idle: std.sync.Atomic.new(0u64), wake: std.sync.Channel.new(0u64)
         beats: atomics((workers + SPARES + 1u64 + GUESTS) * STEP), tallies: atomics((workers + SPARES + 1u64 + GUESTS) * STEP)
         stuck: std.sync.Atomic.new(0u64), used: std.sync.Atomic.new(workers), halted: std.sync.Atomic.new(0u64)
@@ -315,7 +314,7 @@ pub fn pool_new<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pac
 /// Ends a pool no worker runs any more.
 pub fn pool_drop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(move p: Pool<M>) needs { Room } {
     Room.done(p.base, p.slots.len())
-    let Pool { slots, free, doors, away, outs, calls_away, open, groups, dues, desk, jobs, waits, halls, free_halls, outs_back, backs, lanes, wake, births, .. } = move p
+    let Pool { slots, free, doors, away, outs, open, groups, dues, desk, jobs, waits, halls, free_halls, outs_back, lanes, wake, births, .. } = move p
     std.sync.Shared.release(move births)
     Vec.drain_with(move slots) { move s =>
         let Slot { mail, book, .. } = move s
@@ -325,9 +324,8 @@ pub fn pool_drop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pa
     let _ = std.sync.Mutex.into_inner(move free)
     Vec.drain_with(move doors) { move d => let _ = std.sync.Mutex.into_inner(move d) }
     Vec.drain_with(move lanes) { move l => let _ = std.sync.Mutex.into_inner(move l) }
-    std.sync.Channel.release<Mail<M>>(move away)
+    std.sync.Channel.release<Abroad<M>>(move away)
     Vec.drain_with(move outs) { move o => let _ = std.sync.Mutex.into_inner(move o) }
-    std.sync.Channel.release<Call>(move calls_away)
     Vec.drain_with(move open) { move t => let _ = std.sync.Mutex.into_inner(move t) }
     Vec.drain_with(move groups) { move t => let _ = std.sync.Mutex.into_inner(move t) }
     let _ = std.sync.Mutex.into_inner(move dues)
@@ -337,7 +335,6 @@ pub fn pool_drop<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pa
     Vec.drain_with(move halls) { move h => std.sync.Channel.release<Ended>(move h) }
     std.sync.Channel.release<u64>(move free_halls)
     Vec.drain_with(move outs_back) { move o => let _ = std.sync.Mutex.into_inner(move o) }
-    std.sync.Channel.release<Given>(move backs)
     std.sync.Channel.release<u64>(move wake)
 }
 
@@ -505,7 +502,7 @@ priv fn deliver<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pac
     let shard = shard_of(key)
     let (how, i) = if machine_of(key) != 0u64 && machine_of(key) != machine(p) { (0u64, 0u64) } else { lookup(p, lane, shard, key, Protocol.begins(msg)) }
     if how == 0u64 {
-        if lane == outside(p) { let _ = p.away.try_send(Mail<M> { key, msg }); return }
+        if lane == outside(p) { let _ = p.away.try_send(.Mail { mail: Mail<M> { key, msg } }); return }
         // Swapped in, as a block may not consume what it is given.
         let one: Option<Mail<M>> = .Some(Mail<M> { key, msg })
         p.outs[lane].with { mut v => if move std.mem.replace(mut one, Option<Mail<M>>.None) is .Some(m) { v.push(move m) } }
@@ -528,10 +525,9 @@ pub fn take_out<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pac
 
 /// Leaves what worker `me` has for other nodes to whoever empties `away`.
 pub fn hand_out<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, me: u64) {
-    let all = take_out(p, me)
-    for m in move all { let _ = p.away.try_send(move m) }
-    let backs = take_backs(p, me)
-    for g in move backs { let _ = p.backs.try_send(move g) }
+    let (mails, backs) = (take_out(p, me), take_backs(p, me))
+    for mail in move mails { let _ = p.away.try_send(.Mail { mail }) }
+    for given in move backs { let _ = p.away.try_send(.Back { given }) }
 }
 
 /// Takes the answers of worker `me` to questions from other nodes. After [[take_out]], which resets the count of both.
@@ -727,7 +723,7 @@ priv fn end_group<M: Protocol + std.Portable + std.Storable + std.Clone + bind.P
 priv fn give_back<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, lane: u64, to: Asker, move answer: Answer, mut hold: u64, may_hold: bool) {
     if to.ticket == 0u64 { return }
     if to.node == peek(p.node) || to.node == 0u64 { finish(p, lane, to.ticket, .Some(move answer), mut hold, may_hold); return }
-    if lane == outside(p) { let _ = p.backs.try_send(Given { to, answer }); return }
+    if lane == outside(p) { let _ = p.away.try_send(.Back { given: Given { to, answer } }); return }
     let one: Option<Given> = .Some(Given { to, answer })
     p.outs_back[lane].with { mut v => if move std.mem.replace(mut one, Option<Given>.None) is .Some(g) { v.push(move g) } }
     put(p.left[lane * STEP], peek(p.left[lane * STEP]) + 1u64)
@@ -938,7 +934,7 @@ priv fn send_all<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pa
 @inline priv fn send_one<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: Pool<M>, me: u64, key: u64, q: Asker, s: Sent, mut g: Going, mut hold: u64) needs { Room } {
     match s {
         .To { key: to } => { let msg: M = freed(Protocol.read(mut g.data)); deliver(p, me, to, move msg, mut hold, true) }
-        .Pay { to } => give_back(p, me, to, paid_in(mut g.data), mut hold, true)
+        .Pay { to } => give_back(p, me, to, freed_answer(paid_next(mut g.paid, mut g.paid_at)), mut hold, true)
         .Child { key: to } => { let msg: M = freed(Protocol.read(mut g.data)); bear(p, me, key, to, move msg) }
         .Stop { key: who } => call(p, .Stop { key: who })
         .Watch { key: who } => {

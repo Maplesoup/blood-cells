@@ -159,14 +159,6 @@ prop "start: no number is given twice, though shards move, the nodes do not see 
     }
 }
 
-/// Carries what `a` has for the other node.
-priv fn carry_over(a: Pool<Street>, b: Pool<Street>) -> bool needs { Room } {
-    let some = false
-    while move a.away.try_recv() is .Ok(m) { let Mail { key, msg } = move m; tell(b, key, move msg); some = true }
-    while move a.backs.try_recv() is .Ok(g) { let Given { to, answer } = move g; let none = NOBODY; answer_here(b, to.ticket, move answer, mut none, false); some = true }
-    some
-}
-
 @trials(1000)
 prop "start: nothing overtakes a start, though shards move meanwhile" {
     let dials = sim_dials()
@@ -186,8 +178,7 @@ prop "start: nothing overtakes a start, though shards move meanwhile" {
         let moves = 0u64
         let done = false
         for _ in 0u64..20_000u64 {
-            let some = carry_over(a, b)
-            some = carry_over(b, a) || some
+            let some = ferry(a, b) + ferry(b, a) > 0u64
             if moves < 40u64 && going.len() < 4u64 && tape.pick(3u64) == 2u64 {
                 let s = tape.pick(SHARDS)
                 let busy = false
@@ -239,13 +230,13 @@ test "start: no start is turned away, though shards close while actors are being
                     loop { if move shard_empty(p, s) is .Some(x) { all = move x; break } }
                     shard_open(p, s, all)
                     moves += 1u64
-                    while move p.away.try_recv() is .Ok(m) { let Mail { key, msg } = move m; if Protocol.begins(msg) { starts += 1u64 }; tell(p, key, move msg) }
+                    while move p.away.try_recv() is .Ok(.Mail { mail: m }) { let Mail { key, msg } = move m; if Protocol.begins(msg) { starts += 1u64 }; tell(p, key, move msg) }
                 }
             }
             loop {
                 settle(p)
                 let some = false
-                while move p.away.try_recv() is .Ok(m) { let Mail { key, msg } = move m; if Protocol.begins(msg) { starts += 1u64 }; tell(p, key, move msg); some = true }
+                while move p.away.try_recv() is .Ok(.Mail { mail: m }) { let Mail { key, msg } = move m; if Protocol.begins(msg) { starts += 1u64 }; tell(p, key, move msg); some = true }
                 if !some { break }
             }
             let (paid, other) = (0u64, 0u64)

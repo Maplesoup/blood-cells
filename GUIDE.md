@@ -32,7 +32,7 @@ The derive makes, for a service `Bank` with functions `x`:
 | | is |
 |---|---|
 | `Bank.msg_start(..)` | what to start one with: what `start` takes after `me` |
-| `Bank.at(machine, 7)` | the actor of this kind that was started as number 7 on that machine, an `cells.Id<Account>` |
+| `Bank.at(machine, 7)` | the actor of this kind that was started as number 7 on that machine, a `cells.Id<Account>` |
 | `Bank.msg_x(..)` | what to tell or ask it, where `x` returns nothing or something |
 | `Bank.then_x(..)` | what to do with an answer, where `x` takes a `Reply` |
 
@@ -167,10 +167,10 @@ a customer may have the same number.
 
     @derive(cells.Kinds) pub enum Town { Shop(Shop.Msg), Customer(Customer.Msg) }
 
-    // In `Customer`, where `shop` is an `cells.Id<Stock>`:
+    // In `Customer`, where `shop` is a `cells.Id<Stock>`:
     ctx.ask(shop, Shop.msg_sell(me, 5), std.time.seconds(1), Customer.then_bought(shop))
 
-Running some on one node, as in a test. The pool of one kind is an `cells.Pool<Bank.Msg>`, that of several an
+Running some on one node, as in a test. The pool of one kind is a `cells.Pool<Bank.Msg>`, that of several an
 `cells.Pool<Town>`:
 
     test "an account adds up" {
@@ -411,7 +411,7 @@ That answers the id, which is the child's for as long as the parent has it: a ch
 - A child that is stopped, or stops itself, is nobody's child any more, and is not started again. The parent hears of that if it watches it.
 - A parent that is stopped or crashes takes its children along. After a crash its `start` is called again, and starts new ones.
 - A child that crashes more than `Limits.max` times in a row within `Limits.window` has **fallen**. It starts afresh all the same, and `child_fell(mut s, child: cells.AnyId)` tells the parent, if it has such a
-  function. `cells.any(id)` makes an `cells.AnyId` of any id, to compare it with.
+  function. `cells.any(id)` makes a `cells.AnyId` of any id, to compare it with.
 - If children fall more than 3 times within 5 seconds, the parent falls itself: it starts afresh with new children, and its own parent sees to that. One that has no parent does so after a second.
 
 **Children that must outlive a crash of whoever uses them get a parent that does nothing else**: a service with no more than a `start`, as above, and a function that answers their ids. With nothing to do it has
@@ -552,7 +552,7 @@ What to know:
   sender can change places while their actor goes over to a new release.
 - A node that dies takes with it its actors and the messages on their way to it.
 - One thread of a node watches all that comes in and another does the waiting for what goes out, so a node can talk to every
-  other in the cluster (127 machines). It has about 36 threads in all.
+  other in the cluster (127 machines). It has about 34 threads in all.
 - Messages between nodes that are ready at the same moment share a frame, and none waits for company. A worker with
   nothing else to do writes its own to the connection. While a worker sleeps, the thread that reads a message
   runs the actor it is for, and another goes on reading if that takes more than 10ms or so.

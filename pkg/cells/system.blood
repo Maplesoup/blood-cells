@@ -68,9 +68,7 @@ pub fn system<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>
             let (still, left) = (0u64, false)
             while still < 100u64 {
                 std.sys.Clock.sleep(if left { std.time.millis(1) } else { std.time.millis(5) })
-                let (lost, _) = wire_lost(w)
-                let stuck = wire_stuck(w)
-                for (i, n) in [(N_STUCK, stuck), (N_GROUPS, wire_holds(w)), (N_ACTORS, pool_actors(p)), (graft.N_CRASHED, pool_crashes(p) + read(broken)), (N_BROKEN, read(broken)), (N_DOWN, pool_ailing(p)), (N_LOST, pool_dead(p) + lost), (N_UNKEPT, pool_unkept(p)), (N_OPEN, pool_pending(p)), (graft.N_DONE, pool_handled(p))] { graft.show(s, i, n) }
+                for (i, n) in [(N_STUCK, wire_stuck(w)), (N_GROUPS, wire_holds(w)), (N_ACTORS, pool_actors(p)), (graft.N_CRASHED, pool_crashes(p) + read(broken)), (N_BROKEN, read(broken)), (N_DOWN, pool_ailing(p)), (N_LOST, pool_dead(p) + wire_lost(w)), (N_UNKEPT, pool_unkept(p)), (N_OPEN, pool_pending(p)), (graft.N_DONE, pool_handled(p))] { graft.show(s, i, n) }
                 if !graft.leaving(s) { still = 0u64; continue }
                 if !left { left = true; wire_away(w, true) }
                 // Over a while, as an answer on its way is in none of these.

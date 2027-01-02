@@ -12,7 +12,7 @@
 ///         fn check(_s: Account, other: cells.Id<Account>, mut ctx: cells.Context<Account>) {
 ///             ctx.ask(other, Bank.msg_balance(), std.time.millis(500), Bank.then_checked(other))
 ///         }
-///         // Gets an answer: takes an `cells.Reply`. What else it takes was said when asking.
+///         // Gets an answer: takes a `cells.Reply`. What else it takes was said when asking.
 ///         fn checked(mut s: Account, reply: cells.Reply<u64>, _other: cells.Id<Account>) {
 ///             match reply { .Got(n) => s.seen = n, .TooLate => (), .Down => () }
 ///         }
@@ -28,7 +28,7 @@
 ///
 /// and whoever is outside of actors `cells.pool_send(pool, to, ..)` and `cells.pool_ask(pool, to, .., within)`.
 ///
-/// An `cells.Id<Account>` is an actor whose state is an `Account`, and is only sent what such an actor understands.
+/// A `cells.Id<Account>` is an actor whose state is an `Account`, and is only sent what such an actor understands.
 /// So every kind of actor needs a state type of its own.
 ///
 /// A function that sends takes `mut ctx: cells.Context<Account>`, whose `ctx.me` is the actor itself; one that only wants
@@ -129,7 +129,7 @@ impl bind.Pack for Parcel {
 /// Where a function of an actor with state `S` stands: `me` is that actor, and what it sends and asks goes out from
 /// here once the function has finished.
 pub linear struct Context<S> { me: Id<S>, priv raw: Going = Going {}, priv kit: Kit = Kit {} }
-priv struct Going { data: Parcel = Parcel {}, one: Option<Sent> = .None, two: Option<Sent> = .None, more: Vec<Sent> = [], jobs: Vec<RawJob> = [], job_at: u64 = 0u64, group: u64 = 0u64, member: u64 = 0u64 }
+priv struct Going { data: Parcel = Parcel {}, one: Option<Sent> = .None, two: Option<Sent> = .None, more: Vec<Sent> = [], jobs: Vec<RawJob> = [], job_at: u64 = 0u64, paid: Vec<Answer> = [], paid_at: u64 = 0u64, group: u64 = 0u64, member: u64 = 0u64 }
 /// The answer is apart, so that a message that asks nothing does not carry room for one along.
 pub linear struct RawOut { priv kit: Kit = Kit {}, priv going: Going = Going {}, priv answer: Option<Given> = .None }
 
@@ -213,29 +213,10 @@ pub fn Context.machines<S>(c: Context<S>) -> Vec<u64> { if c.kit.births is .Some
 pub fn Context.owe<S, R>(mut c: Context<S>) -> Owed<R> { Owed<R> { to: c.kit.asker } }
 pub fn owing<R>(owed: Owed<R>) -> Later<R> { let _ = owed.to.ticket; Later<R> { now: .None } }
 /// Gives the answer that is owed. Only the first one counts.
-pub fn Context.pay<S, R: bind.Pack>(mut c: Context<S>, owed: Owed<R>, x: R) {
-    note(mut c.raw, .Pay { to: owed.to })
-    let bytes: Vec<u8> = []
-    bind.Pack.pack(answer(x), mut bytes.items)
-    // `pour` counts on a number in whatever is sent.
-    pack_in_word(mut c.raw.data, 0u64)
-    pack_in_blob(mut c.raw.data, move bytes)
-}
+pub fn Context.pay<S, R: bind.Pack>(mut c: Context<S>, owed: Owed<R>, x: R) { note(mut c.raw, .Pay { to: owed.to }); c.raw.paid.push(answer(x)) }
 /// Gives up on an answer that is owed: whoever asked hears `Down`.
-pub fn Context.refuse<S, R>(mut c: Context<S>, owed: Owed<R>) {
-    note(mut c.raw, .Pay { to: owed.to })
-    let bytes: Vec<u8> = []
-    bind.Pack.pack(Answer.Down, mut bytes.items)
-    pack_in_word(mut c.raw.data, 0u64)
-    pack_in_blob(mut c.raw.data, move bytes)
-}
-priv fn paid_in(mut data: Parcel) -> Answer needs { Room } {
-    let _ = unpack_from_word(mut data)
-    let b = unpack_from_blob(mut data)
-    if b.len() > 0u64 { Room.detach(b.view_of()) }
-    answer_read(b)
-}
-priv fn answer_read(b: Vec<u8>) -> Answer { try { let r = bind.reader_with_limit(b.view_of(), 1_073_741_824u64)?; bind.Pack.unpack(b.view_of(), mut r)? } catch { _ => .Down } }
+pub fn Context.refuse<S, R>(mut c: Context<S>, owed: Owed<R>) { note(mut c.raw, .Pay { to: owed.to }); c.raw.paid.push(.Down) }
+priv fn paid_next(mut all: Vec<Answer>, mut at: u64) -> Answer { let i = at; at += 1u64; std.mem.replace(mut all[i], Answer.Down) }
 
 /// Sends `m` to this actor itself, after `delay`.
 pub fn Context.after<S>(mut c: Context<S>, delay: std.time.Duration, move m: Told<S>) {
@@ -299,7 +280,7 @@ pub fn ns_of(d: std.time.Duration) -> u64 { if d.ns > 0i64 { d.ns.to_u64() } els
 
 /// This function gets an answer: name it with `then_x` when asking.
 pub struct ItGetsAnAnswer { priv why: u64 }
-/// Only a function that takes an `cells.Reply` can be given an answer.
+/// Only a function that takes a `cells.Reply` can be given an answer.
 pub struct ItTakesNoReply { priv why: u64 }
 /// `start` with nothing but `me`, `family` and `child_fell` are called by the pool alone.
 pub struct ThePoolCallsIt { priv why: u64 }
@@ -422,6 +403,7 @@ priv fn going_clear(mut g: Going) {
     g.two = .None
     if g.more.len() > 0u64 { g.more = [] }
     if g.jobs.len() > 0u64 { g.jobs = []; g.job_at = 0u64 }
+    if g.paid.len() > 0u64 { g.paid = []; g.paid_at = 0u64 }
     g.data.count = 0u64
     g.data.taken = 0u64
     g.data.at = 0u64
@@ -492,7 +474,7 @@ pub fn blob_buffer(b: Vec<u8>) -> [u8] { b.view_of() }
 /// The messages in what a function sent.
 @inline pub fn outbox_of<M: Protocol + std.Storable>(move o: RawOut, mut hand: Kit) -> Outbox<M> {
     let RawOut { kit, going, answer } = move o
-    let Going { data, one, two, more, jobs, .. } = move going
+    let Going { data, one, two, more, jobs, paid, paid_at, .. } = move going
     std.mem.swap(mut kit, mut hand)
     kit_drop(move kit)
     let out: Outbox<M> = Outbox { jobs: move jobs, answer: move answer }
@@ -506,7 +488,7 @@ pub fn blob_buffer(b: Vec<u8>) -> [u8] { b.view_of() }
         i += 1u64
         match s {
             .To { key } => { let msg: M = Protocol.read(mut data); if out.step is .None { out.send(key, move msg) } else { out.steps.push(.Mail { mail: Mail<M> { key, msg } }) } }
-            .Pay { to } => { let _ = unpack_from_word(mut data); let b = unpack_from_blob(mut data); out.then(.Pay { given: Given { to, answer: answer_read(b) } }) }
+            .Pay { to } => out.then(.Pay { given: Given { to, answer: paid_next(mut paid, mut paid_at) } })
             .Child { key } => { let msg: M = Protocol.read(mut data); out.then(.Child { mail: Mail<M> { key, msg } }) }
             .Stop { key } => out.then(.Stop { key })
             .Watch { key } => out.then(.Watch { key, msg: Protocol.read(mut data) })

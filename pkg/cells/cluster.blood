@@ -278,7 +278,6 @@ priv fn confirm(mut c: Cluster, i: u64) {
     post_frame(mut c, node, .Got { session, upto })
 }
 
-
 /// Takes in message `seq` of the session under way with member `i`, passing on what is now in turn.
 priv fn take_one(mut c: Cluster, i: u64, seq: u64, to: u64, move bytes: Vec<u8>) {
     let node = c.members[i].is.node

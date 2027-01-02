@@ -159,12 +159,18 @@ prop "sim: a tree is whole at rest, whoever crashes when" {
     }
 }
 
-/// Carries what `a` has for the other node.
-priv fn over(a: Pool<Tallies.Msg>, b: Pool<Tallies.Msg>) -> bool needs { Room } {
-    let some = false
-    while move a.away.try_recv() is .Ok(m) { let Mail { key, msg } = move m; tell(b, key, move msg); some = true }
-    while move a.backs.try_recv() is .Ok(g) { let Given { to, answer } = move g; let none = NOBODY; answer_here(b, to.ticket, move answer, mut none, false); some = true }
-    some
+/// Carries what `from` has for the other node, and counts that.
+priv fn ferry<M: Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(from: Pool<M>, to: Pool<M>) -> u64 {
+    let n = 0u64
+    while move from.away.try_recv() is .Ok(x) {
+        n += 1u64
+        match move x {
+            .Mail { mail } => { let Mail { key, msg } = move mail; tell(to, key, move msg) }
+            .Back { given } => { let Given { to: q, answer } = move given; let none = NOBODY; answer_here(to, q.ticket, move answer, mut none, false) }
+            .Call { c } => call(to, c)
+        }
+    }
+    n
 }
 
 @trials(1000)
@@ -187,8 +193,7 @@ prop "sim: actors move between nodes while mail and questions are on their way" 
         let moves = 0u64
         let done = false
         for _ in 0u64..5_000u64 {
-            let some = over(a, b)
-            some = over(b, a) || some
+            let some = ferry(a, b) + ferry(b, a) > 0u64
             if going is .None && moves < 6u64 && tape.pick(8u64) == 7u64 {
                 let s = homes[tape.pick(3u64)]
                 moves += 1u64

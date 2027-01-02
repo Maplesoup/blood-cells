@@ -43,9 +43,9 @@ pub fn state_in<T: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> Vec<T> fails {
 pub fn not_a_message<T>(at: u64) -> T fails { std.Malformed } { fail std.Malformed { at } }
 pub fn pack_tag(tag: u64, mut out: buf<u8>) { bind.Pack.pack(tag, mut out) }
 pub fn unpack_tag(bytes: [u8], mut r: bind.Reader) -> u64 fails { std.Malformed } { bind.Pack.unpack(bytes, mut r)? }
-/// The parts of job `j`, if it is one of service `mine`.
+/// The parts of job `j`. One of another service than `mine` ends here, and whoever wanted it hears `Down`.
 pub fn raw_data(j: RawJob, mine: u64) -> Parcel {
-    if j.service != mine { let _ = not_a_job() }
+    if j.service != mine { corrupt<()>() }
     j.data.clone()
 }
 pub fn swap_state<M: std.Storable>(mut s: M, move new: M) -> M { std.mem.replace(mut s, move new) }
@@ -58,7 +58,7 @@ pub fn knows_only(kind: u64, mine: u64) -> bool { kind == mine }
 
 /// How a value travels: packed, as a text or bytes that go along as they are, or as a plain number.
 @derive(Copy, Eq) priv enum Kind { Packed, Text, Blob, Word, Who }
-@derive(Copy, Eq) priv enum Role { Start, Begin, Family, ChildFell, Told, Asked, Answer }
+@derive(Copy, Eq) priv enum Role { Begin, Family, ChildFell, Told, Asked, Answer }
 
 priv struct Part { name: str, ty: std.meta.Ty, convention: std.meta.Convention, kind: Kind }
 /// `args` says how to call it: a number is a part, `CTX` is the context.
@@ -125,7 +125,7 @@ priv fn part_of(s: std.meta.Schema, op: str, p: std.meta.ParamSig) -> Part fails
         .Slice { .. } | .View { .. } | .Mut { .. } | .Closure { .. } | .ClosureFrom { .. } => fail no(op, "`${p.name}` of `$op` is borrowed, and what is sent must be owned: use `Vec` or `str`")
         _ => ()
     }
-    if std.meta.instance_item(s, p.ty, "cells.Later") is .Some(_) { fail no(op, "`${p.name}` of `$op` is an `cells.Later`, which can only be returned: to get an answer, take `reply: cells.Reply<R>` and name `$op` with `then_$op` when asking") }
+    if std.meta.instance_item(s, p.ty, "cells.Later") is .Some(_) { fail no(op, "`${p.name}` of `$op` is a `cells.Later`, which can only be returned: to get an answer, take `reply: cells.Reply<R>` and name `$op` with `then_$op` when asking") }
     if std.meta.is_inout(p.convention) { fail no(op, "`${p.name}` of `$op` cannot be `mut`: only the state and `out` can") }
     Part { name: p.name.clone(), ty: p.ty, convention: p.convention, kind: kind_of(s, p.ty) }
 }
@@ -150,7 +150,7 @@ priv fn plan_actor(s: std.meta.Schema) -> (std.meta.Ty, Vec<Op>) fails { std.met
                 for i in 1u64..ps.len() {
                     if std.meta.is_instance(s, ps[i].ty, "cells.Context", 1u64) {
                         if !std.meta.is_inout(ps[i].convention) { fail no(name, "write `mut ${ps[i].name}: cells.Context<..>` in `start`") }
-                        if !of_state(s, ps[i].ty, "cells.Context", st) { fail no(name, "`${ps[i].name}` of `start` is an `cells.Context<State>`, where `State` is what `start` returns") }
+                        if !of_state(s, ps[i].ty, "cells.Context", st) { fail no(name, "`${ps[i].name}` of `start` is a `cells.Context<State>`, where `State` is what `start` returns") }
                         args.push((CTX, ps[i].convention)); continue
                     }
                     if reply_in(s, ps[i].ty) is .Some(_) { fail no(name, "`start` gets no answers") }
@@ -178,7 +178,7 @@ priv fn plan_actor(s: std.meta.Schema) -> (std.meta.Ty, Vec<Op>) fails { std.met
             let p = ps[i]
             if std.meta.is_instance(s, p.ty, "cells.Context", 1u64) {
                 if !std.meta.is_inout(p.convention) && !std.meta.is_read(p.convention) { fail no(name, "write `mut ${p.name}: cells.Context<..>` in `$name`") }
-                if !of_state(s, p.ty, "cells.Context", st) { fail no(name, "`${p.name}` of `$name` is an `cells.Context<State>`, where `State` is the state of this actor") }
+                if !of_state(s, p.ty, "cells.Context", st) { fail no(name, "`${p.name}` of `$name` is a `cells.Context<State>`, where `State` is the state of this actor") }
                 args.push((CTX, p.convention)); continue
             }
             // Whoever calls would otherwise have to say who is called, twice.
@@ -282,7 +282,7 @@ priv fn get_from(mut b: std.meta.Builder, u: U, place: std.meta.Expr, p: Part) -
     run_fn(mut b, u.s, verb(p.kind, "unpack_from"), types, [io(place)])?
 }
 
-priv fn is_message(o: Op) -> bool { o.role != .Start && o.role != .Family }
+priv fn is_message(o: Op) -> bool { o.role != .Family }
 priv fn field_names(o: Op) -> Vec<str> { let v: Vec<str> = []; if owes(o) { v.push("asker__") }; for p in o.parts { v.push(p.name.clone()) }; v }
 /// A parameter of a function that is written: what may be moved on is taken by `move`.
 priv fn param(name: str, t: std.meta.Ty, c: std.meta.Convention) -> std.meta.ParamSig { std.meta.ParamSig { name: name.clone(), ty: t, convention: c, attrs: [], refined: .None } }
@@ -486,14 +486,7 @@ priv fn protocol_impl(mut b: std.meta.Builder, u: U, ops: Vec<Op>) -> std.meta.I
         if !is_message(o) { continue }
         let tag = say_number(o.name)
         // buffer: known only when all but at most one part own nothing.
-        let owner: Option<u64> = .None
-        let many = false
-        for i in 0u64..o.parts.len() {
-            if !taken(o.parts[i].kind) && (is_flat(u.s, o.parts[i].ty, 0u64) || flat_reply(u.s, o.parts[i].ty)) { continue }
-            if !taken(o.parts[i].kind) || owner is .Some(_) { many = true }
-            owner = .Some(i)
-        }
-        if !many {
+        if owner_in(u.s, [p.ty for p in o.parts]) is .Some(owner) {
             let one = if owner is .Some(i) {
                 let l = spot(mut b, "m_${o.parts[i].name}")
                 run_fn(mut b, u.s, if o.parts[i].kind == .Text { "cells.text_buffer" } else { "cells.blob_buffer" }, [], [rd(l)])?
@@ -540,8 +533,8 @@ priv fn protocol_impl(mut b: std.meta.Builder, u: U, ops: Vec<Op>) -> std.meta.I
     let nob = run_fn(mut b, u.s, "cells.nobody", [], [])?
     askers.push(anything(mut b, nob))
     fns.push(std.meta.ImplFn { name: "asker", overflow: .Default, body: choose(mut b, p0, move askers) })
-    fns.push(std.meta.ImplFn { name: "asked_by", overflow: .Default, body: or_itself(mut b, u, move asked) })
-    fns.push(std.meta.ImplFn { name: "answered", overflow: .Default, body: or_itself(mut b, u, move answered) })
+    fns.push(std.meta.ImplFn { name: "asked_by", overflow: .Default, body: or_itself(mut b, move asked) })
+    fns.push(std.meta.ImplFn { name: "answered", overflow: .Default, body: or_itself(mut b, move answered) })
     let nothing = variant(mut b, u.msg, "none__", [])
     reads.push(anything(mut b, nothing))
     let t = run_fn(mut b, u.s, "cells.unpack_from_tag", [], [io(p0)])?
@@ -583,10 +576,22 @@ priv fn tales(mut b: std.meta.Builder, u: U, ops: Vec<Op>) -> std.meta.Expr fail
     choose(mut b, p0, move arms)
 }
 
+/// Which of these is a text or bytes while all others own nothing, or that none owns anything. `.None` if it cannot be said so simply.
+priv fn owner_in(s: std.meta.Schema, parts: Vec<std.meta.Ty>) -> Option<Option<u64>> {
+    let owner: Option<u64> = .None
+    for i in 0u64..parts.len() {
+        let t = parts[i]
+        let whole = taken(kind_of(s, t))
+        if !whole && (is_flat(s, t, 0u64) || flat_reply(s, t)) { continue }
+        if !whole || owner is .Some(_) { return .None }
+        owner = .Some(i)
+    }
+    .Some(owner)
+}
 priv fn flat_reply(s: std.meta.Schema, t: std.meta.Ty) -> bool { if reply_in(s, t) is .Some(r) { is_flat(s, r, 0u64) } else { false } }
 
 /// Matches the message in parameter 0, which it takes, and gives any other back as it is.
-priv fn or_itself(mut b: std.meta.Builder, u: U, move arms: Vec<std.meta.MatchArm>) -> std.meta.Expr {
+priv fn or_itself(mut b: std.meta.Builder, move arms: Vec<std.meta.MatchArm>) -> std.meta.Expr {
     let p0 = std.meta.param(mut b, 0u32)
     if arms.len() == 0u64 { return moved(mut b, p0) }
     let other = std.meta.push_pat(mut b, .Bind { name: "other__" })
@@ -594,7 +599,6 @@ priv fn or_itself(mut b: std.meta.Builder, u: U, move arms: Vec<std.meta.MatchAr
     let itself = moved(mut b, l)
     arms.push(std.meta.arm(mut b, other, itself))
     let m = moved(mut b, p0)
-    let _ = u
     choose(mut b, m, move arms)
 }
 
@@ -803,15 +807,7 @@ priv fn lend(mut b: std.meta.Builder, s: std.meta.Schema, v: Sort, mut arms: Vec
     let bytes = std.meta.push_ty(mut b, .Slice { elem: byte })
     for m in variants {
         if m.name == "state__" || m.name == "none__" { continue }
-        let owner: Option<u64> = .None
-        let many = false
-        for i in 0u64..m.fields.len() {
-            let k = kind_of(s, m.fields[i].ty)
-            if !taken(k) && (is_flat(s, m.fields[i].ty, 0u64) || flat_reply(s, m.fields[i].ty)) { continue }
-            if !taken(k) || owner is .Some(_) { many = true }
-            owner = .Some(i)
-        }
-        if many { continue }
+        let .Some(owner) = owner_in(s, [f.ty for f in m.fields]) else { continue }
         let inside: Vec<std.meta.PatField> = []
         for i in 0u64..m.fields.len() {
             let pat = if owner is .Some(o) && o == i { std.meta.push_pat(mut b, .Bind { name: "b__" }) } else { std.meta.push_pat(mut b, .Wildcard) }
