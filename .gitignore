@@ -4,5 +4,6 @@
 /pkg/cells_graft/
 /pkg/graft/
 /pkg/graft_signed/
+/bin/
 /releases/
 /.graft/
